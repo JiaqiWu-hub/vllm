@@ -945,6 +945,50 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             ),
             per_engine_labelvalues,
         )
+        self.histogram_queue_remote_kv_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_queue_remote_kv_seconds",
+                documentation=(
+                    "Histogram of request queue time waiting for remote KV data."
+                ),
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.histogram_queue_capacity_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_queue_capacity_seconds",
+                documentation=(
+                    "Histogram of request queue time waiting for scheduler capacity."
+                ),
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.histogram_queue_constraint_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_queue_constraint_seconds",
+                documentation=(
+                    "Histogram of request queue time waiting for request constraints."
+                ),
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.histogram_queue_ready_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_queue_ready_seconds",
+                documentation=(
+                    "Histogram of schedulable request queue time between steps."
+                ),
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
         self.histogram_scheduler_dispatch_time_request = create_metric_per_engine(
             self._histogram_cls(
                 name="vllm:request_scheduler_dispatch_seconds",
@@ -1262,6 +1306,18 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             )
             self.histogram_queue_time_request[engine_idx].observe(
                 finished_request.queued_time
+            )
+            self.histogram_queue_remote_kv_time_request[engine_idx].observe(
+                finished_request.queue_remote_kv_time
+            )
+            self.histogram_queue_capacity_time_request[engine_idx].observe(
+                finished_request.queue_capacity_time
+            )
+            self.histogram_queue_constraint_time_request[engine_idx].observe(
+                finished_request.queue_constraint_time
+            )
+            self.histogram_queue_ready_time_request[engine_idx].observe(
+                finished_request.queue_ready_time
             )
             self.histogram_prefill_time_request[engine_idx].observe(
                 finished_request.prefill_time

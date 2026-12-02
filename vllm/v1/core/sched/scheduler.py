@@ -57,6 +57,8 @@ from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.request_timing import QueueWaitReason
+from vllm.v1.request_trace import RequestTraceWriter
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -85,6 +87,12 @@ class Scheduler(SchedulerInterface):
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
+        self.request_trace_writer = RequestTraceWriter.from_env(
+            self.parallel_config.data_parallel_rank
+        )
+        self.collect_request_timing = (
+            self.log_stats or self.request_trace_writer is not None
+        )
         self.observability_config = vllm_config.observability_config
         self.kv_metrics_collector: KVCacheMetricsCollector | None = None
         if self.observability_config.kv_cache_metrics:
@@ -418,6 +426,14 @@ class Scheduler(SchedulerInterface):
 
         # For logging.
         scheduled_timestamp = time.monotonic()
+        scheduled_wall_timestamp = time.time()
+        queue_wait_reasons: dict[str, QueueWaitReason] = {}
+        if self.collect_request_timing:
+            for request in itertools.chain(self.waiting, self.skipped_waiting):
+                request.close_queue_wait_interval(
+                    scheduled_timestamp,
+                    scheduled_wall_timestamp,
+                )
 
         self.kv_cache_manager.new_step_starts()
 
@@ -640,6 +656,11 @@ class Scheduler(SchedulerInterface):
                 if self._is_blocked_waiting_status(
                     request.status
                 ) and not self._try_promote_blocked_waiting_request(request):
+                    queue_wait_reasons[request_id] = (
+                        QueueWaitReason.REMOTE_KV
+                        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                        else QueueWaitReason.CONSTRAINT
+                    )
                     if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                         logger.debug(
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
@@ -660,6 +681,7 @@ class Scheduler(SchedulerInterface):
                     )
                 ):
                     # Scheduling would exceed max_loras, skip.
+                    queue_wait_reasons[request_id] = QueueWaitReason.CONSTRAINT
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -731,6 +753,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
+                            queue_wait_reasons[request_id] = QueueWaitReason.REMOTE_KV
                             request_queue.pop_request()
                             step_skipped_waiting.prepend_request(request)
                             continue
@@ -756,6 +779,7 @@ class Scheduler(SchedulerInterface):
                             request, num_computed_tokens
                         )
                     ):
+                        queue_wait_reasons[request_id] = QueueWaitReason.CONSTRAINT
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
                         continue
@@ -787,6 +811,7 @@ class Scheduler(SchedulerInterface):
                     # DP prefill balancing: async KV loads (the branch above) are
                     # allowed to start even on throttled steps, but committing new
                     # prefill compute is deferred to a cadence-aligned step.
+                    queue_wait_reasons[request_id] = QueueWaitReason.CONSTRAINT
                     break
                 else:
                     # Number of tokens to be scheduled.
@@ -806,6 +831,7 @@ class Scheduler(SchedulerInterface):
                     ):
                         # If chunked_prefill is disabled,
                         # we can stop the scheduling here.
+                        queue_wait_reasons[request_id] = QueueWaitReason.CAPACITY
                         break
 
                     num_new_tokens = min(num_new_tokens, token_budget)
@@ -827,6 +853,7 @@ class Scheduler(SchedulerInterface):
                         )
                         if num_new_tokens == 0:
                             # The request cannot be scheduled.
+                            queue_wait_reasons[request_id] = QueueWaitReason.CONSTRAINT
                             break
 
                 # Skip block alignment when setting up async receive (no local work).
@@ -839,6 +866,7 @@ class Scheduler(SchedulerInterface):
                         num_uncached_common_prefix_tokens,
                     )
                     if num_new_tokens == 0:
+                        queue_wait_reasons[request_id] = QueueWaitReason.CONSTRAINT
                         break
 
                 # Handles an edge case when P/D Disaggregation
@@ -887,6 +915,7 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    queue_wait_reasons[request_id] = QueueWaitReason.CAPACITY
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -918,6 +947,7 @@ class Scheduler(SchedulerInterface):
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
+                    queue_wait_reasons[request_id] = QueueWaitReason.REMOTE_KV
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     step_skipped_waiting.prepend_request(request)
                     # Set num_computed_tokens even though KVs are not yet loaded.
@@ -938,11 +968,14 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 self.running.append(request)
-                if self.log_stats:
+                if self.collect_request_timing:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
                     )
-                    request.mark_scheduled(scheduled_timestamp)
+                    request.mark_scheduled(
+                        scheduled_timestamp,
+                        scheduled_wall_timestamp,
+                    )
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
                 elif request.status == RequestStatus.PREEMPTED:
@@ -1074,7 +1107,7 @@ class Scheduler(SchedulerInterface):
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             new_block_ids_to_zero=new_block_ids_to_zero,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
-            collect_request_timing=self.log_stats,
+            collect_request_timing=self.collect_request_timing,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1099,6 +1132,14 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if self.collect_request_timing:
+            self._update_waiting_queue_wait_reasons(
+                queue_wait_reasons,
+                token_budget,
+                defer_prefills,
+                scheduled_timestamp,
+                scheduled_wall_timestamp,
+            )
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1123,7 +1164,7 @@ class Scheduler(SchedulerInterface):
         if request.spec_token_ids:
             request.spec_token_ids = []
         request.num_preemptions += 1
-        if self.log_stats:
+        if self.collect_request_timing:
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
         # Put the request back to the waiting queue.
@@ -1222,10 +1263,11 @@ class Scheduler(SchedulerInterface):
             else update.arrival_time
         )
 
-        if self.log_stats:
+        if self.collect_request_timing:
             queued_timestamp = time.monotonic()
+            queued_wall_timestamp = time.time()
             session.record_event(EngineCoreEventType.QUEUED, queued_timestamp)
-            session.mark_queued(queued_timestamp, time.time())
+            session.mark_queued(queued_timestamp, queued_wall_timestamp)
 
     def _make_cached_request_data(
         self,
@@ -1664,6 +1706,7 @@ class Scheduler(SchedulerInterface):
                         routed_experts = routing_data[end - len(new_token_ids) : end]
 
             finish_reason = None
+            trace_finished_request = False
             if stopped:
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
                 # reset the status to WAITING for streaming requests that continue.
@@ -1671,6 +1714,7 @@ class Scheduler(SchedulerInterface):
                 finished = self._handle_stopped_request(request)
                 if finished:
                     kv_transfer_params = self._free_request(request)
+                    trace_finished_request = True
 
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
@@ -1692,11 +1736,25 @@ class Scheduler(SchedulerInterface):
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             timing = request_timings.get(req_id) if request_timings else None
             request_timing = None
-            if timing is not None and num_output_tokens_before == 0:
-                first_token_at = time.monotonic() if generated_token_ids else None
-                request.observe_prefill_worker_step(timing, first_token_at)
-                if first_token_at is not None:
+            if timing is not None:
+                is_prefill = num_output_tokens_before == 0
+                first_token_at = (
+                    time.monotonic() if is_prefill and generated_token_ids else None
+                )
+                first_token_wall_at = (
+                    time.time() if first_token_at is not None else None
+                )
+                request.observe_prefill_worker_step(
+                    timing,
+                    first_token_at,
+                    first_token_wall_at,
+                    is_prefill,
+                )
+                if first_token_at is not None and self.log_stats:
                     request_timing = request.get_request_timing()
+
+            if trace_finished_request:
+                self._trace_finished_request(request)
 
             if (
                 new_token_ids
@@ -1828,6 +1886,38 @@ class Scheduler(SchedulerInterface):
             RequestStatus.WAITING_FOR_REMOTE_KVS,
             RequestStatus.WAITING_FOR_STREAMING_REQ,
         )
+
+    def _update_waiting_queue_wait_reasons(
+        self,
+        queue_wait_reasons: dict[str, QueueWaitReason],
+        token_budget: int,
+        defer_prefills: bool,
+        timestamp: float,
+        wall_timestamp: float,
+    ) -> None:
+        """Set the reason for each waiting request's next queue interval."""
+        for request in itertools.chain(self.waiting, self.skipped_waiting):
+            reason = queue_wait_reasons.get(request.request_id)
+            if reason is None:
+                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    reason = QueueWaitReason.REMOTE_KV
+                elif (
+                    request.status
+                    in (
+                        RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
+                        RequestStatus.WAITING_FOR_STREAMING_REQ,
+                    )
+                    or self._pause_state != PauseState.UNPAUSED
+                    or defer_prefills
+                ):
+                    reason = QueueWaitReason.CONSTRAINT
+                elif (
+                    len(self.running) == self.max_num_running_reqs or token_budget == 0
+                ):
+                    reason = QueueWaitReason.CAPACITY
+                else:
+                    reason = QueueWaitReason.READY
+            request.set_queue_wait_reason(reason, timestamp, wall_timestamp)
 
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):
@@ -2001,10 +2091,11 @@ class Scheduler(SchedulerInterface):
             self.requests[request.request_id] = request
             if self.connector is not None:
                 self.connector.on_new_request(request)
-            if self.log_stats:
+            if self.collect_request_timing:
                 queued_timestamp = time.monotonic()
+                queued_wall_timestamp = time.time()
                 request.record_event(EngineCoreEventType.QUEUED, queued_timestamp)
-                request.mark_queued(queued_timestamp, time.time())
+                request.mark_queued(queued_timestamp, queued_wall_timestamp)
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
@@ -2066,8 +2157,15 @@ class Scheduler(SchedulerInterface):
 
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)
+            self._trace_finished_request(request)
 
         return [(r.request_id, r.client_index) for r in valid_requests]
+
+    def _trace_finished_request(self, request: Request) -> None:
+        if self.request_trace_writer is None:
+            return
+        request.mark_finished(time.monotonic(), time.time())
+        self.request_trace_writer.write(request)
 
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False

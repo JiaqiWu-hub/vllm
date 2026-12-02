@@ -231,6 +231,8 @@ class LLMEngine:
         if not isinstance(request_id, str):
             raise TypeError(f"request_id must be a string, got {type(request_id)}")
 
+        if arrival_time is None and isinstance(prompt, dict):
+            arrival_time = prompt.get("arrival_time")
         frontend_started_at = arrival_time if arrival_time is not None else time.time()
 
         # Process raw inputs into the request.

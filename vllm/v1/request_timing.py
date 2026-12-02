@@ -1,8 +1,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+import enum
+import time
+from dataclasses import dataclass, field
 
 import msgspec
+
+
+class QueueWaitReason(enum.StrEnum):
+    """Mutually exclusive reasons for time spent in the request queue."""
+
+    REMOTE_KV = "remote_kv"
+    CAPACITY = "capacity"
+    CONSTRAINT = "constraint"
+    READY = "ready"
 
 
 class WorkerRequestTiming(
@@ -20,6 +31,39 @@ class WorkerRequestTiming(
     worker_ended_at: float
 
 
+@dataclass
+class WorkerStepTrace:
+    """Monotonic timestamps retained for one scheduled worker step."""
+
+    phase: str
+    worker_started_at: float
+    forward_started_at: float
+    forward_ended_at: float
+    sampling_started_at: float
+    worker_ended_at: float
+    produced_first_token: bool = False
+
+
+@dataclass
+class QueueWaitInterval:
+    """One contiguous interval spent waiting for a specific reason."""
+
+    reason: QueueWaitReason
+    started_at: float
+    ended_at: float
+    started_wall_time: float
+    ended_wall_time: float
+
+
+@dataclass
+class RequestScheduleEvent:
+    """One scheduler lifecycle event retained for request tracing."""
+
+    event: str
+    timestamp: float
+    wall_time: float
+
+
 class RequestTiming(
     msgspec.Struct,
     array_like=True,
@@ -30,10 +74,16 @@ class RequestTiming(
 
     frontend_preprocess_seconds: float = 0.0
     queue_wait_seconds: float = 0.0
+    queue_remote_kv_seconds: float = 0.0
+    queue_capacity_seconds: float = 0.0
+    queue_constraint_seconds: float = 0.0
+    queue_ready_seconds: float = 0.0
     scheduler_dispatch_seconds: float = 0.0
     prefill_forward_active_seconds: float = 0.0
     prefill_inter_step_gap_seconds: float = 0.0
     first_token_postprocess_seconds: float = 0.0
+    # Wall-clock timestamp when the engine core observed the first token.
+    first_token_wall_time: float = 0.0
 
     @property
     def total_seconds(self) -> float:
@@ -55,12 +105,27 @@ class RequestTimingState:
     queued_at: float = 0.0
     queued_wall_at: float = 0.0
     scheduled_at: float = 0.0
+    scheduled_wall_at: float = 0.0
     worker_started_at: float = 0.0
     last_worker_ended_at: float = 0.0
     prefill_forward_active_seconds: float = 0.0
     prefill_inter_step_gap_seconds: float = 0.0
     sampling_started_at: float = 0.0
     first_token_at: float = 0.0
+    first_token_wall_at: float = 0.0
+    queue_wait_reason: QueueWaitReason = QueueWaitReason.READY
+    queue_reason_started_at: float = 0.0
+    queue_reason_started_wall_at: float = 0.0
+    queue_remote_kv_seconds: float = 0.0
+    queue_capacity_seconds: float = 0.0
+    queue_constraint_seconds: float = 0.0
+    queue_ready_seconds: float = 0.0
+    queue_wait_intervals: list[QueueWaitInterval] = field(default_factory=list)
+    worker_steps: list[WorkerStepTrace] = field(default_factory=list)
+    schedule_events: list[RequestScheduleEvent] = field(default_factory=list)
+    finished_at: float = 0.0
+    finished_wall_at: float = 0.0
+    trace_emitted: bool = False
 
     def mark_queued(self, timestamp: float, wall_timestamp: float) -> None:
         """Record when the request first entered the waiting queue.
@@ -72,29 +137,141 @@ class RequestTimingState:
         if self.queued_at == 0.0:
             self.queued_at = timestamp
             self.queued_wall_at = wall_timestamp
+            self.queue_wait_reason = QueueWaitReason.READY
+            self.queue_reason_started_at = timestamp
+            self.queue_reason_started_wall_at = wall_timestamp
 
-    def mark_scheduled(self, timestamp: float) -> None:
+    def record_schedule_event(
+        self,
+        event: str,
+        timestamp: float,
+        wall_timestamp: float,
+    ) -> None:
+        """Retain one scheduler lifecycle event."""
+        self.schedule_events.append(
+            RequestScheduleEvent(
+                event=event,
+                timestamp=timestamp,
+                wall_time=wall_timestamp,
+            )
+        )
+
+    def close_queue_wait_interval(
+        self,
+        timestamp: float,
+        wall_timestamp: float = 0.0,
+    ) -> None:
+        """Accumulate time spent in the current queue-wait reason.
+
+        Args:
+            timestamp: Engine-core monotonic timestamp when the interval ends.
+            wall_timestamp: Wall-clock timestamp when the interval ends.
+        """
+        if self.queued_at == 0.0 or self.scheduled_at != 0.0:
+            return
+        if self.queue_reason_started_at == 0.0:
+            return
+
+        elapsed = max(0.0, timestamp - self.queue_reason_started_at)
+        if self.queue_wait_reason == QueueWaitReason.REMOTE_KV:
+            self.queue_remote_kv_seconds += elapsed
+        elif self.queue_wait_reason == QueueWaitReason.CAPACITY:
+            self.queue_capacity_seconds += elapsed
+        elif self.queue_wait_reason == QueueWaitReason.CONSTRAINT:
+            self.queue_constraint_seconds += elapsed
+        else:
+            self.queue_ready_seconds += elapsed
+        if elapsed > 0.0:
+            if (
+                self.queue_wait_intervals
+                and self.queue_wait_intervals[-1].reason == self.queue_wait_reason
+                and self.queue_wait_intervals[-1].ended_at
+                == self.queue_reason_started_at
+            ):
+                self.queue_wait_intervals[-1].ended_at = timestamp
+                self.queue_wait_intervals[-1].ended_wall_time = wall_timestamp
+            else:
+                self.queue_wait_intervals.append(
+                    QueueWaitInterval(
+                        reason=self.queue_wait_reason,
+                        started_at=self.queue_reason_started_at,
+                        ended_at=timestamp,
+                        started_wall_time=self.queue_reason_started_wall_at,
+                        ended_wall_time=wall_timestamp,
+                    )
+                )
+        self.queue_reason_started_at = 0.0
+        self.queue_reason_started_wall_at = 0.0
+
+    def set_queue_wait_reason(
+        self,
+        reason: QueueWaitReason,
+        timestamp: float,
+        wall_timestamp: float = 0.0,
+    ) -> None:
+        """Set the reason that applies until the next scheduler observation.
+
+        Args:
+            reason: Mutually exclusive reason for the upcoming wait interval.
+            timestamp: Engine-core monotonic timestamp when the reason starts.
+            wall_timestamp: Wall-clock timestamp when the reason starts.
+        """
+        if self.queued_at == 0.0 or self.scheduled_at != 0.0:
+            return
+        if self.queue_reason_started_at != 0.0:
+            if self.queue_wait_reason == reason:
+                return
+            self.close_queue_wait_interval(timestamp, wall_timestamp)
+        self.queue_wait_reason = reason
+        self.queue_reason_started_at = timestamp
+        self.queue_reason_started_wall_at = wall_timestamp
+
+    def mark_scheduled(self, timestamp: float, wall_timestamp: float = 0.0) -> None:
         """Record when the request was first admitted by the scheduler.
 
         Args:
             timestamp: Monotonic timestamp from the engine core.
+            wall_timestamp: Wall-clock timestamp for this transition.
         """
         if self.scheduled_at == 0.0:
+            self.close_queue_wait_interval(timestamp, wall_timestamp)
             self.scheduled_at = timestamp
+            self.scheduled_wall_at = wall_timestamp
 
     def observe_worker_step(
         self,
         timing: WorkerRequestTiming,
         first_token_at: float | None = None,
+        first_token_wall_at: float | None = None,
+        is_prefill: bool = True,
     ) -> None:
-        """Accumulate one prefill step using an exclusive time decomposition.
+        """Retain one worker step and accumulate prefill timing.
 
         Args:
             timing: Worker timestamps for the scheduled step.
             first_token_at: Engine-core timestamp when the first output token
                 became visible, or ``None`` when this step did not produce a
                 token.
+            first_token_wall_at: Wall-clock timestamp paired with
+                ``first_token_at``.
+            is_prefill: Whether the worker step belongs to the prefill phase.
         """
+        produced_first_token = first_token_at is not None
+        self.worker_steps.append(
+            WorkerStepTrace(
+                phase="prefill" if is_prefill else "decode",
+                worker_started_at=timing.worker_started_at,
+                forward_started_at=timing.forward_started_at,
+                forward_ended_at=timing.forward_ended_at,
+                sampling_started_at=timing.sampling_started_at,
+                worker_ended_at=timing.worker_ended_at,
+                produced_first_token=produced_first_token,
+            )
+        )
+
+        if not is_prefill:
+            return
+
         if self.worker_started_at == 0.0:
             self.worker_started_at = timing.worker_started_at
         else:
@@ -118,9 +295,25 @@ class RequestTimingState:
 
         self.sampling_started_at = timing.sampling_started_at
         self.first_token_at = first_token_at
+        self.first_token_wall_at = first_token_wall_at or time.time()
         self.prefill_inter_step_gap_seconds += max(
             0.0, self.sampling_started_at - timing.forward_ended_at
         )
+
+    def mark_finished(self, timestamp: float, wall_timestamp: float) -> None:
+        """Record terminal timestamps and close any active queue interval."""
+        if self.finished_at != 0.0:
+            return
+        self.close_queue_wait_interval(timestamp, wall_timestamp)
+        self.finished_at = timestamp
+        self.finished_wall_at = wall_timestamp
+
+    def claim_trace(self) -> bool:
+        """Claim ownership for emitting this request's trace record."""
+        if self.trace_emitted:
+            return False
+        self.trace_emitted = True
+        return True
 
     def snapshot(self) -> RequestTiming | None:
         """Return the completed TTFT decomposition, if the request has one.
@@ -142,6 +335,10 @@ class RequestTimingState:
                 0.0, self.queued_wall_at - self.frontend_started_at
             ),
             queue_wait_seconds=max(0.0, self.scheduled_at - self.queued_at),
+            queue_remote_kv_seconds=self.queue_remote_kv_seconds,
+            queue_capacity_seconds=self.queue_capacity_seconds,
+            queue_constraint_seconds=self.queue_constraint_seconds,
+            queue_ready_seconds=self.queue_ready_seconds,
             scheduler_dispatch_seconds=max(
                 0.0, self.worker_started_at - self.scheduled_at
             ),
@@ -150,4 +347,5 @@ class RequestTimingState:
             first_token_postprocess_seconds=max(
                 0.0, self.first_token_at - self.sampling_started_at
             ),
+            first_token_wall_time=self.first_token_wall_at,
         )

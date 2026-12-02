@@ -300,6 +300,8 @@ class AsyncLLM(EngineClient):
         if self.errored:
             raise EngineDeadError()
 
+        if arrival_time is None and isinstance(prompt, dict):
+            arrival_time = prompt.get("arrival_time")
         frontend_started_at = arrival_time if arrival_time is not None else time.time()
         is_pooling = isinstance(params, PoolingParams)
 

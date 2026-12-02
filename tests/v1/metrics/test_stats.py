@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from vllm.v1.engine import FinishReason
+import pytest
+
+from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.metrics.stats import (
     IterationStats,
+    LoRARequestStates,
     PrefillStats,
     PromptTokenStats,
     RequestStateStats,
@@ -15,6 +18,33 @@ def test_iteration_stats_repr():
     assert repr(iteration_stats).startswith("IterationStats(")
 
 
+def test_iteration_stats_adds_engine_to_frontend_delivery_to_postprocess():
+    iteration_stats = IterationStats()
+    iteration_stats.iteration_timestamp = 100.75
+    req_stats = RequestStateStats(arrival_time=99.0)
+    request_timing = RequestTiming(
+        first_token_postprocess_seconds=0.05,
+        first_token_wall_time=100.70,
+    )
+    output = EngineCoreOutput(
+        request_id="test-req-delivery",
+        new_token_ids=[1],
+        request_timing=request_timing,
+    )
+
+    iteration_stats.update_from_output(
+        output,
+        engine_core_timestamp=10.0,
+        is_prefilling=True,
+        req_stats=req_stats,
+        lora_states=LoRARequestStates(),
+        lora_name=None,
+    )
+
+    assert req_stats.request_timing is request_timing
+    assert request_timing.first_token_postprocess_seconds == pytest.approx(0.10)
+
+
 def test_finished_request_stats_copy_ttft_decomposition():
     iteration_stats = IterationStats()
     req_stats = RequestStateStats(arrival_time=0.0)
@@ -25,6 +55,10 @@ def test_finished_request_stats_copy_ttft_decomposition():
     req_stats.request_timing = RequestTiming(
         frontend_preprocess_seconds=0.2,
         queue_wait_seconds=0.1,
+        queue_remote_kv_seconds=0.04,
+        queue_capacity_seconds=0.03,
+        queue_constraint_seconds=0.02,
+        queue_ready_seconds=0.01,
         scheduler_dispatch_seconds=0.05,
         prefill_forward_active_seconds=0.3,
         prefill_inter_step_gap_seconds=0.15,
@@ -40,6 +74,10 @@ def test_finished_request_stats_copy_ttft_decomposition():
     )
 
     finished_req = iteration_stats.finished_requests[0]
+    assert finished_req.queue_remote_kv_time == 0.04
+    assert finished_req.queue_capacity_time == 0.03
+    assert finished_req.queue_constraint_time == 0.02
+    assert finished_req.queue_ready_time == 0.01
     assert finished_req.frontend_preprocess_time == 0.2
     assert finished_req.scheduler_dispatch_time == 0.05
     assert finished_req.prefill_forward_active_time == 0.3

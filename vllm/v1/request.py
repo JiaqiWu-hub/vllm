@@ -22,6 +22,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.request_timing import (
+    QueueWaitReason,
     RequestTiming,
     RequestTimingState,
     WorkerRequestTiming,
@@ -85,8 +86,10 @@ class Request:
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
         frontend_started_at: float | None = None,
+        external_request_id: str | None = None,
     ) -> None:
         self.request_id = request_id
+        self.external_request_id = external_request_id or request_id
         self.client_index = client_index
         self.priority = priority
         self.sampling_params = sampling_params
@@ -235,6 +238,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             frontend_started_at=request.frontend_started_at,
+            external_request_id=request.external_req_id,
         )
 
     def append_output_token_ids(
@@ -307,7 +311,13 @@ class Request:
         event_type: EngineCoreEventType,
         timestamp: float | None = None,
     ) -> None:
-        self.events.append(EngineCoreEvent.new_event(event_type, timestamp))
+        event = EngineCoreEvent.new_event(event_type, timestamp)
+        self.events.append(event)
+        self.request_timing.record_schedule_event(
+            event_type.name,
+            event.timestamp,
+            time.time(),
+        )
 
     def take_events(self) -> list[EngineCoreEvent] | None:
         if not self.events:
@@ -331,28 +341,76 @@ class Request:
         """
         self.request_timing.mark_queued(timestamp, wall_timestamp)
 
-    def mark_scheduled(self, timestamp: float) -> None:
+    def close_queue_wait_interval(
+        self,
+        timestamp: float,
+        wall_timestamp: float = 0.0,
+    ) -> None:
+        """Close the current queue-wait interval.
+
+        Args:
+            timestamp: Engine-core monotonic timestamp when the interval ends.
+            wall_timestamp: Wall-clock timestamp when the interval ends.
+        """
+        self.request_timing.close_queue_wait_interval(timestamp, wall_timestamp)
+
+    def set_queue_wait_reason(
+        self,
+        reason: QueueWaitReason,
+        timestamp: float,
+        wall_timestamp: float = 0.0,
+    ) -> None:
+        """Set the reason for the request's next queue-wait interval.
+
+        Args:
+            reason: Mutually exclusive queue-wait reason.
+            timestamp: Engine-core monotonic timestamp when the reason starts.
+            wall_timestamp: Wall-clock timestamp when the reason starts.
+        """
+        self.request_timing.set_queue_wait_reason(reason, timestamp, wall_timestamp)
+
+    def mark_scheduled(self, timestamp: float, wall_timestamp: float = 0.0) -> None:
         """Record when this request was first admitted by the scheduler.
 
         Args:
             timestamp: Monotonic timestamp from the engine core.
+            wall_timestamp: Wall-clock timestamp for this transition.
         """
-        self.request_timing.mark_scheduled(timestamp)
+        self.request_timing.mark_scheduled(timestamp, wall_timestamp)
 
     def observe_prefill_worker_step(
         self,
         timing: WorkerRequestTiming,
         first_token_at: float | None = None,
+        first_token_wall_at: float | None = None,
+        is_prefill: bool = True,
     ) -> None:
-        """Accumulate one prefill step from the worker timing sample.
+        """Retain one worker step from the worker timing sample.
 
         Args:
             timing: Worker timestamps for the scheduled step.
             first_token_at: Engine-core timestamp when the first output token
                 became visible, or ``None`` when this step did not produce a
                 token.
+            first_token_wall_at: Wall-clock timestamp paired with
+                ``first_token_at``.
+            is_prefill: Whether the worker step belongs to the prefill phase.
         """
-        self.request_timing.observe_worker_step(timing, first_token_at)
+        self.request_timing.observe_worker_step(
+            timing,
+            first_token_at,
+            first_token_wall_at,
+            is_prefill,
+        )
+
+    def mark_finished(self, timestamp: float, wall_timestamp: float) -> None:
+        """Record the terminal request timestamps.
+
+        Args:
+            timestamp: Engine-core monotonic timestamp when the request ended.
+            wall_timestamp: Wall-clock timestamp when the request ended.
+        """
+        self.request_timing.mark_finished(timestamp, wall_timestamp)
 
     def get_request_timing(self) -> RequestTiming | None:
         """Return the completed request-level TTFT decomposition, if any."""

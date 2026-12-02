@@ -2,7 +2,11 @@
 
 import pytest
 
-from vllm.v1.request_timing import RequestTimingState, WorkerRequestTiming
+from vllm.v1.request_timing import (
+    QueueWaitReason,
+    RequestTimingState,
+    WorkerRequestTiming,
+)
 
 
 def test_request_timing_state_chunked_prefill_decomposition():
@@ -34,11 +38,21 @@ def test_request_timing_state_chunked_prefill_decomposition():
     assert timing is not None
     assert timing.frontend_preprocess_seconds == pytest.approx(0.2)
     assert timing.queue_wait_seconds == pytest.approx(0.1)
+    assert timing.queue_ready_seconds == pytest.approx(0.1)
+    assert timing.queue_remote_kv_seconds == 0.0
+    assert timing.queue_capacity_seconds == 0.0
+    assert timing.queue_constraint_seconds == 0.0
     assert timing.scheduler_dispatch_seconds == pytest.approx(0.1)
     assert timing.prefill_forward_active_seconds == pytest.approx(0.5)
     assert timing.prefill_inter_step_gap_seconds == pytest.approx(0.8)
     assert timing.first_token_postprocess_seconds == pytest.approx(0.1)
+    assert timing.first_token_wall_time > 0.0
     assert timing.total_seconds == pytest.approx(1.8)
+    assert [step.phase for step in state.worker_steps] == ["prefill", "prefill"]
+    assert state.worker_steps[-1].produced_first_token
+    assert len(state.queue_wait_intervals) == 1
+    assert state.queue_wait_intervals[0].reason == QueueWaitReason.READY
+    assert state.queue_wait_intervals[0].ended_at == pytest.approx(10.1)
 
 
 def test_request_timing_state_incomplete_request_has_no_snapshot():
@@ -56,3 +70,78 @@ def test_request_timing_state_incomplete_request_has_no_snapshot():
     )
 
     assert state.snapshot() is None
+
+
+def test_request_timing_state_queue_wait_is_mutually_exclusive():
+    state = RequestTimingState(frontend_started_at=100.0)
+    state.mark_queued(timestamp=10.0, wall_timestamp=100.2)
+
+    state.close_queue_wait_interval(10.1)
+    state.set_queue_wait_reason(QueueWaitReason.REMOTE_KV, 10.1)
+    state.close_queue_wait_interval(10.3)
+    state.set_queue_wait_reason(QueueWaitReason.CAPACITY, 10.3)
+    state.close_queue_wait_interval(10.4)
+    state.set_queue_wait_reason(QueueWaitReason.CONSTRAINT, 10.4)
+    state.close_queue_wait_interval(10.6)
+    state.set_queue_wait_reason(QueueWaitReason.READY, 10.6)
+    state.mark_scheduled(10.8)
+
+    state.observe_worker_step(
+        WorkerRequestTiming(
+            worker_started_at=10.9,
+            forward_started_at=11.0,
+            forward_ended_at=11.1,
+            sampling_started_at=11.2,
+            worker_ended_at=11.3,
+        ),
+        first_token_at=11.3,
+    )
+
+    timing = state.snapshot()
+    assert timing is not None
+    assert timing.queue_wait_seconds == pytest.approx(0.8)
+    assert timing.queue_remote_kv_seconds == pytest.approx(0.2)
+    assert timing.queue_capacity_seconds == pytest.approx(0.1)
+    assert timing.queue_constraint_seconds == pytest.approx(0.2)
+    assert timing.queue_ready_seconds == pytest.approx(0.3)
+    assert [interval.reason for interval in state.queue_wait_intervals] == [
+        QueueWaitReason.READY,
+        QueueWaitReason.REMOTE_KV,
+        QueueWaitReason.CAPACITY,
+        QueueWaitReason.CONSTRAINT,
+        QueueWaitReason.READY,
+    ]
+
+
+def test_request_timing_state_retains_decode_steps_and_claims_trace_once():
+    state = RequestTimingState(frontend_started_at=100.0)
+    state.mark_queued(timestamp=10.0, wall_timestamp=100.1)
+    state.mark_scheduled(10.1, 100.2)
+    state.observe_worker_step(
+        WorkerRequestTiming(
+            worker_started_at=10.2,
+            forward_started_at=10.3,
+            forward_ended_at=10.5,
+            sampling_started_at=10.6,
+            worker_ended_at=10.7,
+        ),
+        first_token_at=10.7,
+        first_token_wall_at=100.8,
+    )
+    state.observe_worker_step(
+        WorkerRequestTiming(
+            worker_started_at=10.8,
+            forward_started_at=10.9,
+            forward_ended_at=11.0,
+            sampling_started_at=11.1,
+            worker_ended_at=11.2,
+        ),
+        is_prefill=False,
+    )
+    state.mark_finished(11.3, 101.4)
+
+    assert [step.phase for step in state.worker_steps] == ["prefill", "decode"]
+    assert state.first_token_wall_at == pytest.approx(100.8)
+    assert state.finished_at == pytest.approx(11.3)
+    assert state.claim_trace()
+    assert not state.claim_trace()

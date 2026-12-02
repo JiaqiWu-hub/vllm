@@ -241,6 +241,10 @@ class FinishedRequestStats:
     num_generation_tokens: int = 0
     max_tokens_param: int | None = None
     queued_time: float = 0.0
+    queue_remote_kv_time: float = 0.0
+    queue_capacity_time: float = 0.0
+    queue_constraint_time: float = 0.0
+    queue_ready_time: float = 0.0
     prefill_time: float = 0.0
     inference_time: float = 0.0
     decode_time: float = 0.0
@@ -381,7 +385,12 @@ class IterationStats:
             if output.prefill_stats is not None:
                 self.prompt_token_stats.update_from_output(output.prefill_stats)
             if output.request_timing is not None:
-                req_stats.request_timing = output.request_timing
+                request_timing = output.request_timing
+                request_timing.first_token_postprocess_seconds += max(
+                    0.0,
+                    self.iteration_timestamp - request_timing.first_token_wall_time,
+                )
+                req_stats.request_timing = request_timing
 
             first_token_latency = self._time_since(req_stats.arrival_time)
             self.time_to_first_tokens_iter.append(first_token_latency)
@@ -490,6 +499,26 @@ class IterationStats:
             mean_time_per_output_token=mean_time_per_output_token,
             is_corrupted=req_stats.is_corrupted,
             num_cached_tokens=num_cached_tokens,
+            queue_remote_kv_time=(
+                request_timing.queue_remote_kv_seconds
+                if request_timing is not None
+                else 0.0
+            ),
+            queue_capacity_time=(
+                request_timing.queue_capacity_seconds
+                if request_timing is not None
+                else 0.0
+            ),
+            queue_constraint_time=(
+                request_timing.queue_constraint_seconds
+                if request_timing is not None
+                else 0.0
+            ),
+            queue_ready_time=(
+                request_timing.queue_ready_seconds
+                if request_timing is not None
+                else 0.0
+            ),
             frontend_preprocess_time=(
                 request_timing.frontend_preprocess_seconds
                 if request_timing is not None
