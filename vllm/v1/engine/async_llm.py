@@ -300,6 +300,7 @@ class AsyncLLM(EngineClient):
         if self.errored:
             raise EngineDeadError()
 
+        frontend_started_at = arrival_time if arrival_time is not None else time.time()
         is_pooling = isinstance(params, PoolingParams)
 
         if (
@@ -339,6 +340,8 @@ class AsyncLLM(EngineClient):
             )
 
             request = prompt
+            if request.frontend_started_at is None:
+                request.frontend_started_at = frontend_started_at
             if request_id != request.request_id:
                 logger.warning_once(
                     "AsyncLLM.add_request() was passed a request_id parameter that "
@@ -352,6 +355,7 @@ class AsyncLLM(EngineClient):
                 params,
                 supported_tasks=await self.get_supported_tasks(),
                 arrival_time=arrival_time,
+                frontend_started_at=frontend_started_at,
                 lora_request=lora_request,
                 tokenization_kwargs=tokenization_kwargs,
                 trace_headers=trace_headers,

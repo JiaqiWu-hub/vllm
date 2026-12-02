@@ -246,6 +246,7 @@ class InputProcessor:
         params: SamplingParams | PoolingParams,
         supported_tasks: tuple[SupportedTask, ...],
         arrival_time: float | None = None,
+        frontend_started_at: float | None = None,
         lora_request: LoRARequest | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
         trace_headers: Mapping[str, str] | None = None,
@@ -253,6 +254,11 @@ class InputProcessor:
         data_parallel_rank: int | None = None,
         resumable: bool = False,
     ) -> EngineCoreRequest:
+        if frontend_started_at is None:
+            frontend_started_at = (
+                arrival_time if arrival_time is not None else time.time()
+            )
+
         self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
 
@@ -376,6 +382,7 @@ class InputProcessor:
             sampling_params=sampling_params,
             pooling_params=pooling_params,
             arrival_time=arrival_time,
+            frontend_started_at=frontend_started_at,
             lora_request=lora_request,
             cache_salt=decoder_inputs.get("cache_salt"),
             priority=priority,

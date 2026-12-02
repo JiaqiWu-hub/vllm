@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.v1.metrics.perf import PerfStats
+from vllm.v1.request_timing import RequestTiming
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
 if TYPE_CHECKING:
@@ -218,6 +219,15 @@ class RequestStateStats:
 
     # Track if this request is corrupted (NaNs in logits)
     is_corrupted: bool = False
+    request_timing: RequestTiming | None = None
+
+    def reset_request_timing(self) -> None:
+        self.queued_ts = 0.0
+        self.scheduled_ts = 0.0
+        self.first_token_ts = 0.0
+        self.last_token_ts = 0.0
+        self.first_token_latency = 0.0
+        self.request_timing = None
 
 
 @dataclass
@@ -237,6 +247,11 @@ class FinishedRequestStats:
     mean_time_per_output_token: float = 0.0
     is_corrupted: bool = False
     num_cached_tokens: int = 0
+    frontend_preprocess_time: float = 0.0
+    scheduler_dispatch_time: float = 0.0
+    prefill_forward_active_time: float = 0.0
+    prefill_inter_step_gap_time: float = 0.0
+    first_token_postprocess_time: float = 0.0
 
 
 @dataclass
@@ -365,6 +380,8 @@ class IterationStats:
         if is_prefilling:
             if output.prefill_stats is not None:
                 self.prompt_token_stats.update_from_output(output.prefill_stats)
+            if output.request_timing is not None:
+                req_stats.request_timing = output.request_timing
 
             first_token_latency = self._time_since(req_stats.arrival_time)
             self.time_to_first_tokens_iter.append(first_token_latency)
@@ -457,6 +474,7 @@ class IterationStats:
             if req_stats.num_generation_tokens - 1 > 0
             else 0
         )
+        request_timing = req_stats.request_timing
 
         finished_req = FinishedRequestStats(
             finish_reason=finish_reason,
@@ -472,6 +490,31 @@ class IterationStats:
             mean_time_per_output_token=mean_time_per_output_token,
             is_corrupted=req_stats.is_corrupted,
             num_cached_tokens=num_cached_tokens,
+            frontend_preprocess_time=(
+                request_timing.frontend_preprocess_seconds
+                if request_timing is not None
+                else 0.0
+            ),
+            scheduler_dispatch_time=(
+                request_timing.scheduler_dispatch_seconds
+                if request_timing is not None
+                else 0.0
+            ),
+            prefill_forward_active_time=(
+                request_timing.prefill_forward_active_seconds
+                if request_timing is not None
+                else 0.0
+            ),
+            prefill_inter_step_gap_time=(
+                request_timing.prefill_inter_step_gap_seconds
+                if request_timing is not None
+                else 0.0
+            ),
+            first_token_postprocess_time=(
+                request_timing.first_token_postprocess_seconds
+                if request_timing is not None
+                else 0.0
+            ),
         )
         self.finished_requests.append(finished_req)
 

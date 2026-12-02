@@ -43,6 +43,21 @@ class SpanAttributes:
     GEN_AI_LATENCY_TIME_IN_MODEL_PREFILL = "gen_ai.latency.time_in_model_prefill"
     GEN_AI_LATENCY_TIME_IN_MODEL_DECODE = "gen_ai.latency.time_in_model_decode"
     GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE = "gen_ai.latency.time_in_model_inference"
+    GEN_AI_LATENCY_TIME_IN_FRONTEND_PREPROCESS = (
+        "gen_ai.latency.time_in_frontend_preprocess"
+    )
+    GEN_AI_LATENCY_TIME_IN_SCHEDULER_DISPATCH = (
+        "gen_ai.latency.time_in_scheduler_dispatch"
+    )
+    GEN_AI_LATENCY_TIME_IN_PREFILL_FORWARD_ACTIVE = (
+        "gen_ai.latency.time_in_prefill_forward_active"
+    )
+    GEN_AI_LATENCY_TIME_IN_PREFILL_INTER_STEP_GAP = (
+        "gen_ai.latency.time_in_prefill_inter_step_gap"
+    )
+    GEN_AI_LATENCY_TIME_IN_FIRST_TOKEN_POSTPROCESS = (
+        "gen_ai.latency.time_in_first_token_postprocess"
+    )
 
 
 class LoadingSpanAttributes:

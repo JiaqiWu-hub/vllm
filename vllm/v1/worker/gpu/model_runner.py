@@ -50,6 +50,7 @@ from vllm.utils.torch_utils import PIN_MEMORY, STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+from vllm.v1.request_timing import WorkerRequestTiming
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.async_utils import AsyncOutput, AsyncPoolingOutput
 from vllm.v1.worker.gpu.attn_utils import (
@@ -1106,6 +1107,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        collect_request_timing = (
+            scheduler_output.collect_request_timing and not dummy_run
+        )
+        worker_started_at = time.monotonic() if collect_request_timing else 0.0
         if not dummy_run:
             # Update the request states.
             self.update_pp_decode_requests()
@@ -1253,13 +1258,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             del intermediate_tensors
 
         # Run model.
+        forward_started_at = 0.0
+        forward_ended_at = 0.0
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.
             assert self.cudagraph_manager is not None
             self.kv_connector.pre_forward(scheduler_output)
+            forward_started_at = time.monotonic() if collect_request_timing else 0.0
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            forward_ended_at = time.monotonic() if collect_request_timing else 0.0
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -1279,6 +1288,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_compiled=skip_compiled,
             ):
                 self.kv_connector.pre_forward(scheduler_output)
+                forward_started_at = time.monotonic() if collect_request_timing else 0.0
                 if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
                     # Run the PIECEWISE graph (compiled PW cudagraph or breakable
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
@@ -1290,6 +1300,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
+                forward_ended_at = time.monotonic() if collect_request_timing else 0.0
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -1314,6 +1325,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states=hidden_states,
             aux_hidden_states=aux_hidden_states,
             finished_req_ids=finished_req_ids,
+            scheduler_output=scheduler_output,
+            worker_started_at=worker_started_at,
+            forward_started_at=forward_started_at,
+            forward_ended_at=forward_ended_at,
         )
 
         if not self.is_last_pp_rank:
@@ -1336,6 +1351,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = self.execute_model_state.hidden_states
         aux_hidden_states = self.execute_model_state.aux_hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
+        scheduler_output = self.execute_model_state.scheduler_output
+        worker_started_at = self.execute_model_state.worker_started_at
+        forward_started_at = self.execute_model_state.forward_started_at
+        forward_ended_at = self.execute_model_state.forward_ended_at
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -1357,6 +1376,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
         # Last rank: sample tokens
+        sampling_started_at = (
+            time.monotonic() if scheduler_output.collect_request_timing else 0.0
+        )
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
@@ -1381,6 +1403,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         # Prepare the model runner output.
+        request_timings = None
+        if scheduler_output.collect_request_timing:
+            worker_ended_at = time.monotonic()
+            request_timings = {
+                req_id: WorkerRequestTiming(
+                    worker_started_at=worker_started_at,
+                    forward_started_at=forward_started_at,
+                    forward_ended_at=forward_ended_at,
+                    sampling_started_at=sampling_started_at,
+                    worker_ended_at=worker_ended_at,
+                )
+                for req_id in scheduler_output.num_scheduled_tokens
+            }
         model_runner_output = ModelRunnerOutput(
             req_ids=input_batch.req_ids,
             # NOTE(woosuk): req_id_to_index is unused in this model runner.
@@ -1388,6 +1423,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_id_to_index={req_id: i for i, req_id in enumerate(input_batch.req_ids)},
             sampled_token_ids=None,  # type: ignore
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
+            request_timings=request_timings,
         )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
@@ -1576,3 +1612,7 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor | None
     aux_hidden_states: list[torch.Tensor] | None
     finished_req_ids: set[str]
+    scheduler_output: SchedulerOutput
+    worker_started_at: float
+    forward_started_at: float
+    forward_ended_at: float

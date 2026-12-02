@@ -171,6 +171,7 @@ from vllm.v1.outputs import (
     make_empty_encoder_model_runner_output,
 )
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+from vllm.v1.request_timing import WorkerRequestTiming
 from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm.v1.sample.logits_processor.interface import LogitsProcessor
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -416,6 +417,9 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
+    worker_started_at: float
+    forward_started_at: float
+    forward_ended_at: float
 
 
 class GPUModelRunner(
@@ -4063,6 +4067,9 @@ class GPUModelRunner(
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        worker_started_at = (
+            time.monotonic() if scheduler_output.collect_request_timing else 0.0
+        )
 
         if self.routed_experts_initialized:
             self.routed_experts_capturer.clear_buffer()
@@ -4311,6 +4318,8 @@ class GPUModelRunner(
         # When spec decode is enabled, defer connector finalization
         # (wait_for_save + clear metadata) until after draft model runs.
         defer_kv_connector_finalize = self.speculative_config is not None
+        forward_started_at = 0.0
+        forward_ended_at = 0.0
         with (
             set_forward_context(
                 attn_metadata,
@@ -4329,12 +4338,18 @@ class GPUModelRunner(
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
         ):
+            forward_started_at = (
+                time.monotonic() if scheduler_output.collect_request_timing else 0.0
+            )
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
                 intermediate_tensors=intermediate_tensors,
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
+            )
+            forward_ended_at = (
+                time.monotonic() if scheduler_output.collect_request_timing else 0.0
             )
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
@@ -4406,6 +4421,9 @@ class GPUModelRunner(
             ec_connector_output,
             cudagraph_stats,
             slot_mappings,
+            worker_started_at,
+            forward_started_at,
+            forward_ended_at,
         )
         self.kv_connector_output = kv_connector_output
 
@@ -4457,6 +4475,9 @@ class GPUModelRunner(
             ec_connector_output,
             cudagraph_stats,
             slot_mappings,
+            worker_started_at,
+            forward_started_at,
+            forward_ended_at,
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
@@ -4467,6 +4488,9 @@ class GPUModelRunner(
                 scheduler_output, grammar_output, self.input_batch, logits
             )
 
+        sampling_started_at = (
+            time.monotonic() if scheduler_output.collect_request_timing else 0.0
+        )
         with record_function_or_nullcontext("gpu_model_runner: sample"):
             sampler_output = self._sample(logits, spec_decode_metadata)
 
@@ -4619,6 +4643,19 @@ class GPUModelRunner(
         self.kv_connector_output = None
 
         with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
+            request_timings = None
+            if scheduler_output.collect_request_timing:
+                worker_ended_at = time.monotonic()
+                request_timings = {
+                    req_id: WorkerRequestTiming(
+                        worker_started_at=worker_started_at,
+                        forward_started_at=forward_started_at,
+                        forward_ended_at=forward_ended_at,
+                        sampling_started_at=sampling_started_at,
+                        worker_ended_at=worker_ended_at,
+                    )
+                    for req_id in scheduler_output.num_scheduled_tokens
+                }
             output = ModelRunnerOutput(
                 req_ids=req_ids_output_copy,
                 req_id_to_index=req_id_to_index_output_copy,
@@ -4630,6 +4667,7 @@ class GPUModelRunner(
                 if self.supports_mm_inputs
                 else None,
                 num_nans_in_logits=num_nans_in_logits,
+                request_timings=request_timings,
                 cudagraph_stats=cudagraph_stats,
                 routed_experts=None,
             )

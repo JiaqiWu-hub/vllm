@@ -244,6 +244,10 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # Worker-side request timing is only collected when request statistics are
+    # enabled.
+    collect_request_timing: bool = False
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

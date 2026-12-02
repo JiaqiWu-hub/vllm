@@ -7,11 +7,44 @@ from vllm.v1.metrics.stats import (
     PromptTokenStats,
     RequestStateStats,
 )
+from vllm.v1.request_timing import RequestTiming
 
 
 def test_iteration_stats_repr():
     iteration_stats = IterationStats()
     assert repr(iteration_stats).startswith("IterationStats(")
+
+
+def test_finished_request_stats_copy_ttft_decomposition():
+    iteration_stats = IterationStats()
+    req_stats = RequestStateStats(arrival_time=0.0)
+    req_stats.scheduled_ts = 0.1
+    req_stats.first_token_ts = 0.5
+    req_stats.last_token_ts = 5.0
+    req_stats.num_generation_tokens = 10
+    req_stats.request_timing = RequestTiming(
+        frontend_preprocess_seconds=0.2,
+        queue_wait_seconds=0.1,
+        scheduler_dispatch_seconds=0.05,
+        prefill_forward_active_seconds=0.3,
+        prefill_inter_step_gap_seconds=0.15,
+        first_token_postprocess_seconds=0.01,
+    )
+
+    iteration_stats.update_from_finished_request(
+        finish_reason=FinishReason.STOP,
+        request_id="test-req-timing",
+        num_prompt_tokens=100,
+        max_tokens_param=10,
+        req_stats=req_stats,
+    )
+
+    finished_req = iteration_stats.finished_requests[0]
+    assert finished_req.frontend_preprocess_time == 0.2
+    assert finished_req.scheduler_dispatch_time == 0.05
+    assert finished_req.prefill_forward_active_time == 0.3
+    assert finished_req.prefill_inter_step_gap_time == 0.15
+    assert finished_req.first_token_postprocess_time == 0.01
 
 
 def test_prefill_kv_computed_with_cache():

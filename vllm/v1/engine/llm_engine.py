@@ -231,6 +231,8 @@ class LLMEngine:
         if not isinstance(request_id, str):
             raise TypeError(f"request_id must be a string, got {type(request_id)}")
 
+        frontend_started_at = arrival_time if arrival_time is not None else time.time()
+
         # Process raw inputs into the request.
         if isinstance(prompt, EngineCoreRequest):
             logger.warning_once(
@@ -240,6 +242,8 @@ class LLMEngine:
             )
 
             request = prompt
+            if request.frontend_started_at is None:
+                request.frontend_started_at = frontend_started_at
             if request_id != request.request_id:
                 logger.warning_once(
                     "LLMEngine.add_request() was passed a request_id parameter that "
@@ -253,6 +257,7 @@ class LLMEngine:
                 params,
                 supported_tasks=self.get_supported_tasks(),
                 arrival_time=arrival_time,
+                frontend_started_at=frontend_started_at,
                 lora_request=lora_request,
                 tokenization_kwargs=tokenization_kwargs,
                 trace_headers=trace_headers,

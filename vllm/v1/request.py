@@ -21,6 +21,11 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.metrics.stats import PrefillStats
+from vllm.v1.request_timing import (
+    RequestTiming,
+    RequestTimingState,
+    WorkerRequestTiming,
+)
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.utils import ConstantList
 
@@ -41,6 +46,7 @@ class StreamingUpdate:
     prompt_token_ids: list[int] | None
     max_tokens: int
     arrival_time: float
+    frontend_started_at: float | None
     sampling_params: SamplingParams | None
 
     @classmethod
@@ -52,6 +58,7 @@ class StreamingUpdate:
             prompt_token_ids=request.prompt_token_ids,
             max_tokens=request.max_tokens,
             arrival_time=request.arrival_time,
+            frontend_started_at=request.frontend_started_at,
             sampling_params=request.sampling_params,
         )
 
@@ -77,6 +84,7 @@ class Request:
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
+        frontend_started_at: float | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -93,6 +101,13 @@ class Request:
                 reasoning_parser_kwargs
             )
         self.arrival_time = arrival_time if arrival_time is not None else time.time()
+        self.request_timing = RequestTimingState(
+            frontend_started_at=(
+                frontend_started_at
+                if frontend_started_at is not None
+                else self.arrival_time
+            )
+        )
 
         self.status = RequestStatus.WAITING
         self.events: list[EngineCoreEvent] = []
@@ -219,6 +234,7 @@ class Request:
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
+            frontend_started_at=request.frontend_started_at,
         )
 
     def append_output_token_ids(
@@ -305,6 +321,51 @@ class Request:
         prefill_stats = self.prefill_stats
         self.prefill_stats = None
         return prefill_stats
+
+    def mark_queued(self, timestamp: float, wall_timestamp: float) -> None:
+        """Record when this request first entered the waiting queue.
+
+        Args:
+            timestamp: Monotonic timestamp from the engine core.
+            wall_timestamp: Wall-clock timestamp used for frontend durations.
+        """
+        self.request_timing.mark_queued(timestamp, wall_timestamp)
+
+    def mark_scheduled(self, timestamp: float) -> None:
+        """Record when this request was first admitted by the scheduler.
+
+        Args:
+            timestamp: Monotonic timestamp from the engine core.
+        """
+        self.request_timing.mark_scheduled(timestamp)
+
+    def observe_prefill_worker_step(
+        self,
+        timing: WorkerRequestTiming,
+        first_token_at: float | None = None,
+    ) -> None:
+        """Accumulate one prefill step from the worker timing sample.
+
+        Args:
+            timing: Worker timestamps for the scheduled step.
+            first_token_at: Engine-core timestamp when the first output token
+                became visible, or ``None`` when this step did not produce a
+                token.
+        """
+        self.request_timing.observe_worker_step(timing, first_token_at)
+
+    def get_request_timing(self) -> RequestTiming | None:
+        """Return the completed request-level TTFT decomposition, if any."""
+        return self.request_timing.snapshot()
+
+    def reset_request_timing(self, frontend_started_at: float) -> None:
+        """Reset timing state for a new streaming-input generation cycle.
+
+        Args:
+            frontend_started_at: Wall-clock timestamp when the new input cycle
+                entered the frontend.
+        """
+        self.request_timing = RequestTimingState(frontend_started_at)
 
     def __lt__(self, other: "Request") -> bool:
         """

@@ -942,6 +942,7 @@ class Scheduler(SchedulerInterface):
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
                     )
+                    request.mark_scheduled(scheduled_timestamp)
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
                 elif request.status == RequestStatus.PREEMPTED:
@@ -1073,6 +1074,7 @@ class Scheduler(SchedulerInterface):
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             new_block_ids_to_zero=new_block_ids_to_zero,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+            collect_request_timing=self.log_stats,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1214,9 +1216,16 @@ class Scheduler(SchedulerInterface):
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
+        session.reset_request_timing(
+            update.frontend_started_at
+            if update.frontend_started_at is not None
+            else update.arrival_time
+        )
 
         if self.log_stats:
-            session.record_event(EngineCoreEventType.QUEUED)
+            queued_timestamp = time.monotonic()
+            session.record_event(EngineCoreEventType.QUEUED, queued_timestamp)
+            session.mark_queued(queued_timestamp, time.time())
 
     def _make_cached_request_data(
         self,
@@ -1474,6 +1483,7 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        request_timings = model_runner_output.request_timings
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -1680,6 +1690,14 @@ class Scheduler(SchedulerInterface):
 
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
+            timing = request_timings.get(req_id) if request_timings else None
+            request_timing = None
+            if timing is not None and num_output_tokens_before == 0:
+                first_token_at = time.monotonic() if generated_token_ids else None
+                request.observe_prefill_worker_step(timing, first_token_at)
+                if first_token_at is not None:
+                    request_timing = request.get_request_timing()
+
             if (
                 new_token_ids
                 or pooler_output is not None
@@ -1698,6 +1716,7 @@ class Scheduler(SchedulerInterface):
                         stop_reason=request.stop_reason,
                         events=request.take_events(),
                         prefill_stats=request.take_prefill_stats(),
+                        request_timing=request_timing,
                         kv_transfer_params=kv_transfer_params,
                         trace_headers=request.trace_headers,
                         routed_experts=routed_experts,
@@ -1983,7 +2002,9 @@ class Scheduler(SchedulerInterface):
             if self.connector is not None:
                 self.connector.on_new_request(request)
             if self.log_stats:
-                request.record_event(EngineCoreEventType.QUEUED)
+                queued_timestamp = time.monotonic()
+                request.record_event(EngineCoreEventType.QUEUED, queued_timestamp)
+                request.mark_queued(queued_timestamp, time.time())
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus

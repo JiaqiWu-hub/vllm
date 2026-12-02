@@ -912,6 +912,78 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             histogram_prefill_time_request, per_engine_labelvalues
         )
 
+        request_timing_buckets = [
+            0.0001,
+            0.0005,
+            0.001,
+            0.0025,
+            0.005,
+            0.01,
+            0.025,
+            0.05,
+            0.075,
+            0.1,
+            0.25,
+            0.5,
+            0.75,
+            1.0,
+            2.5,
+            5.0,
+            10.0,
+            20.0,
+            40.0,
+            80.0,
+            160.0,
+            640.0,
+        ]
+        self.histogram_frontend_preprocess_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_frontend_preprocess_seconds",
+                documentation="Histogram of request frontend preprocessing time.",
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.histogram_scheduler_dispatch_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_scheduler_dispatch_seconds",
+                documentation="Histogram of request scheduler dispatch time.",
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.histogram_prefill_forward_active_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_prefill_forward_active_seconds",
+                documentation="Histogram of active prefill forward time per request.",
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.histogram_prefill_inter_step_gap_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_prefill_inter_step_gap_seconds",
+                documentation="Histogram of prefill inter-step gap time per request.",
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.histogram_first_token_postprocess_time_request = create_metric_per_engine(
+            self._histogram_cls(
+                name="vllm:request_first_token_postprocess_seconds",
+                documentation=(
+                    "Histogram of time from sampling start to first token emission."
+                ),
+                buckets=request_timing_buckets,
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+
         histogram_decode_time_request = self._histogram_cls(
             name="vllm:request_decode_time_seconds",
             documentation="Histogram of time spent in DECODE phase for request.",
@@ -1193,6 +1265,21 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             )
             self.histogram_prefill_time_request[engine_idx].observe(
                 finished_request.prefill_time
+            )
+            self.histogram_frontend_preprocess_time_request[engine_idx].observe(
+                finished_request.frontend_preprocess_time
+            )
+            self.histogram_scheduler_dispatch_time_request[engine_idx].observe(
+                finished_request.scheduler_dispatch_time
+            )
+            self.histogram_prefill_forward_active_time_request[engine_idx].observe(
+                finished_request.prefill_forward_active_time
+            )
+            self.histogram_prefill_inter_step_gap_time_request[engine_idx].observe(
+                finished_request.prefill_inter_step_gap_time
+            )
+            self.histogram_first_token_postprocess_time_request[engine_idx].observe(
+                finished_request.first_token_postprocess_time
             )
             self.histogram_inference_time_request[engine_idx].observe(
                 finished_request.inference_time

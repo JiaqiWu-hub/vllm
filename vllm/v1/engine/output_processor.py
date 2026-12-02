@@ -123,6 +123,7 @@ class StreamingUpdate:
     prompt: str | None
     prompt_token_ids: list[int] | None
     arrival_time: float
+    frontend_started_at: float | None
     final: bool = False
 
 
@@ -205,6 +206,7 @@ class RequestState:
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
+            self.stats.reset_request_timing()
         self.is_prefilling = True
 
     @classmethod
@@ -563,6 +565,7 @@ class OutputProcessor:
             prompt=prompt,
             prompt_token_ids=request.prompt_token_ids,
             arrival_time=request.arrival_time,
+            frontend_started_at=request.frontend_started_at,
         )
 
         # Apply request updates now if the last input already completed.
@@ -747,7 +750,32 @@ class OutputProcessor:
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE: decode_time,
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE: inference_time,
             SpanAttributes.GEN_AI_REQUEST_ID: req_state.external_req_id,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_FRONTEND_PREPROCESS: 0.0,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_SCHEDULER_DISPATCH: 0.0,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_PREFILL_FORWARD_ACTIVE: 0.0,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_PREFILL_INTER_STEP_GAP: 0.0,
+            SpanAttributes.GEN_AI_LATENCY_TIME_IN_FIRST_TOKEN_POSTPROCESS: 0.0,
         }
+        if metrics.request_timing is not None:
+            attributes.update(
+                {
+                    SpanAttributes.GEN_AI_LATENCY_TIME_IN_FRONTEND_PREPROCESS: (
+                        metrics.request_timing.frontend_preprocess_seconds
+                    ),
+                    SpanAttributes.GEN_AI_LATENCY_TIME_IN_SCHEDULER_DISPATCH: (
+                        metrics.request_timing.scheduler_dispatch_seconds
+                    ),
+                    SpanAttributes.GEN_AI_LATENCY_TIME_IN_PREFILL_FORWARD_ACTIVE: (
+                        metrics.request_timing.prefill_forward_active_seconds
+                    ),
+                    SpanAttributes.GEN_AI_LATENCY_TIME_IN_PREFILL_INTER_STEP_GAP: (
+                        metrics.request_timing.prefill_inter_step_gap_seconds
+                    ),
+                    SpanAttributes.GEN_AI_LATENCY_TIME_IN_FIRST_TOKEN_POSTPROCESS: (
+                        metrics.request_timing.first_token_postprocess_seconds
+                    ),
+                }
+            )
 
         # Add optional request parameters
         if req_state.top_p:
