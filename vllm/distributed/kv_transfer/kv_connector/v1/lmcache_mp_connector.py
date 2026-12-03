@@ -21,6 +21,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
+from vllm.v1.request_timing import record_kv_connector_retrieve
 from vllm.v1.utils import ConstantList
 
 try:
@@ -595,6 +596,7 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1):
         self.worker_adapter.batched_submit_retrieve_requests(
             request_ids, ops, event, cache_salts=cache_salts
         )
+        record_kv_connector_retrieve(request_ids)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """

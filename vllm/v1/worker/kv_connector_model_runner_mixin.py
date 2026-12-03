@@ -22,6 +22,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.request_timing import trace_kv_connector_call
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
@@ -86,30 +87,99 @@ class KVConnectorModelRunnerMixin:
         kv_connector = get_kv_transfer_group()
         assert isinstance(kv_connector, KVConnectorBase)
         assert scheduler_output.kv_connector_metadata is not None
-        kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
+        request_ids = tuple(
+            dict.fromkeys(
+                (
+                    *scheduler_output.num_scheduled_tokens,
+                    *scheduler_output.finished_req_ids,
+                )
+            )
+        )
+        event_lists = (
+            [output.request_trace_events]
+            if scheduler_output.collect_request_timing
+            else []
+        )
+        with trace_kv_connector_call(
+            event_lists,
+            interface="bind_connector_metadata",
+            scope="worker",
+            request_ids=request_ids,
+        ):
+            kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
 
         # Background KV cache transfers happen here.
         # These transfers are designed to be async and the requests
         # involved may be disjoint from the running requests.
         # Do this here to save a collective_rpc.
-        kv_connector.start_load_kv(get_forward_context())
+        with trace_kv_connector_call(
+            event_lists,
+            interface="start_load_kv",
+            scope="worker",
+            request_ids=request_ids,
+        ):
+            kv_connector.start_load_kv(get_forward_context())
         try:
             yield output
         finally:
             if wait_for_save and not defer_finalize:
-                kv_connector.wait_for_save()
+                with trace_kv_connector_call(
+                    event_lists,
+                    interface="wait_for_save",
+                    scope="worker",
+                    request_ids=request_ids,
+                ):
+                    kv_connector.wait_for_save()
 
-            output.finished_sending, output.finished_recving = (
-                kv_connector.get_finished(scheduler_output.finished_req_ids)
-            )
-            output.invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
+            with trace_kv_connector_call(
+                event_lists,
+                interface="get_finished",
+                scope="worker",
+                request_ids=request_ids,
+            ):
+                output.finished_sending, output.finished_recving = (
+                    kv_connector.get_finished(scheduler_output.finished_req_ids)
+                )
+            with trace_kv_connector_call(
+                event_lists,
+                interface="get_block_ids_with_load_errors",
+                scope="worker",
+                request_ids=request_ids,
+            ):
+                output.invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
 
-            output.kv_connector_stats = kv_connector.get_kv_connector_stats()
-            output.kv_cache_events = kv_connector.get_kv_connector_kv_cache_events()
-            output.kv_connector_worker_meta = kv_connector.build_connector_worker_meta()
+            with trace_kv_connector_call(
+                event_lists,
+                interface="get_kv_connector_stats",
+                scope="worker",
+                request_ids=request_ids,
+            ):
+                output.kv_connector_stats = kv_connector.get_kv_connector_stats()
+            with trace_kv_connector_call(
+                event_lists,
+                interface="get_kv_cache_events",
+                scope="worker",
+                request_ids=request_ids,
+            ):
+                output.kv_cache_events = kv_connector.get_kv_connector_kv_cache_events()
+            with trace_kv_connector_call(
+                event_lists,
+                interface="build_connector_worker_meta",
+                scope="worker",
+                request_ids=request_ids,
+            ):
+                output.kv_connector_worker_meta = (
+                    kv_connector.build_connector_worker_meta()
+                )
 
             if not defer_finalize:
-                kv_connector.clear_connector_metadata()
+                with trace_kv_connector_call(
+                    event_lists,
+                    interface="clear_connector_metadata",
+                    scope="worker",
+                    request_ids=request_ids,
+                ):
+                    kv_connector.clear_connector_metadata()
 
     @staticmethod
     def use_uniform_kv_cache(

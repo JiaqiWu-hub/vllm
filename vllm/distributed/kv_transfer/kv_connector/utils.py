@@ -22,6 +22,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.v1.kv_cache_interface import KVCacheSpec
+    from vllm.v1.request_timing import KVConnectorTraceEvent
 
 logger = init_logger(__name__)
 
@@ -90,11 +91,14 @@ class KVOutputAggregator:
         aggregated_kv_connector_worker_meta = None
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
-        for model_runner_output in outputs:
+        request_trace_events: list[KVConnectorTraceEvent] = []
+        for worker_index, model_runner_output in enumerate(outputs):
             assert model_runner_output is not None
             kv_output = model_runner_output.kv_connector_output
             if not kv_output:
                 continue
+            if worker_index == output_rank:
+                request_trace_events.extend(kv_output.request_trace_events)
             # Allow the worker to dynamically update the expected number of
             # finished sending/recving for new requests.
             if (
@@ -164,6 +168,7 @@ class KVOutputAggregator:
             kv_cache_events=combined_kv_cache_events or None,
             kv_connector_worker_meta=aggregated_kv_connector_worker_meta or None,
             invalid_block_ids=invalid_block_ids,
+            request_trace_events=request_trace_events,
             expected_finished_count=self._expected_finished_count,
         )
 

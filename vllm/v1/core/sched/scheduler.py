@@ -4,6 +4,7 @@ import itertools
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from typing import Any
 
@@ -57,7 +58,7 @@ from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.request_timing import QueueWaitReason
+from vllm.v1.request_timing import QueueWaitReason, trace_kv_connector_call
 from vllm.v1.request_trace import RequestTraceWriter
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -743,11 +744,14 @@ class Scheduler(SchedulerInterface):
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
-                        ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, num_new_local_computed_tokens
+                        with self._trace_kv_connector_call(
+                            "get_num_new_matched_tokens", (request,)
+                        ):
+                            ext_tokens, load_kv_async = (
+                                self.connector.get_num_new_matched_tokens(
+                                    request, num_new_local_computed_tokens
+                                )
                             )
-                        )
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because
@@ -928,11 +932,14 @@ class Scheduler(SchedulerInterface):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
-                    self.connector.update_state_after_alloc(
-                        request,
-                        self.kv_cache_manager.get_blocks(request_id),
-                        num_external_computed_tokens,
-                    )
+                    with self._trace_kv_connector_call(
+                        "update_state_after_alloc", (request,)
+                    ):
+                        self.connector.update_state_after_alloc(
+                            request,
+                            self.kv_cache_manager.get_blocks(request_id),
+                            num_external_computed_tokens,
+                        )
                     if (
                         self.connector_prefix_cache_stats is not None
                         and connector_prefix_cache_queries != 0
@@ -1115,7 +1122,15 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
-            meta = self._build_kv_connector_meta(self.connector, scheduler_output)
+            scheduled_requests = tuple(
+                self.requests[req_id]
+                for req_id in scheduler_output.num_scheduled_tokens
+                if req_id in self.requests
+            )
+            with self._trace_kv_connector_call(
+                "build_connector_meta", scheduled_requests
+            ):
+                meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
         # Build the connector meta for ECConnector
@@ -1146,6 +1161,19 @@ class Scheduler(SchedulerInterface):
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         return connector.build_connector_meta(scheduler_output)
+
+    def _trace_kv_connector_call(
+        self, interface: str, requests: Iterable[Request]
+    ) -> AbstractContextManager[None]:
+        request_list = tuple(requests)
+        if not self.collect_request_timing or not request_list:
+            return nullcontext()
+        return trace_kv_connector_call(
+            [request.request_timing.connector_events for request in request_list],
+            interface=interface,
+            scope="scheduler",
+            request_ids=(request.request_id for request in request_list),
+        )
 
     def _preempt_request(self, request: Request, timestamp: float) -> None:
         """Preempt a request and put it back to the waiting queue.
@@ -1526,6 +1554,7 @@ class Scheduler(SchedulerInterface):
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
         request_timings = model_runner_output.request_timings
+        self._record_worker_connector_trace_events(kv_connector_output)
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -2090,7 +2119,8 @@ class Scheduler(SchedulerInterface):
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.connector is not None:
-                self.connector.on_new_request(request)
+                with self._trace_kv_connector_call("on_new_request", (request,)):
+                    self.connector.on_new_request(request)
             if self.collect_request_timing:
                 queued_timestamp = time.monotonic()
                 queued_wall_timestamp = time.time()
@@ -2166,6 +2196,17 @@ class Scheduler(SchedulerInterface):
             return
         request.mark_finished(time.monotonic(), time.time())
         self.request_trace_writer.write(request)
+
+    def _record_worker_connector_trace_events(
+        self, connector_output: KVConnectorOutput | None
+    ) -> None:
+        if not self.collect_request_timing or connector_output is None:
+            return
+        for event in connector_output.request_trace_events:
+            for request_id in event.request_ids:
+                request = self.requests.get(request_id)
+                if request is not None:
+                    request.request_timing.connector_events.append(event)
 
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
@@ -2441,15 +2482,16 @@ class Scheduler(SchedulerInterface):
 
         block_ids = self.kv_cache_manager.get_block_ids(request.request_id)
 
-        if not isinstance(self.connector, SupportsHMA):
-            # NOTE(Kuntai): We should deprecate this code path after we enforce
-            # all connectors to support HMA.
-            # Hybrid memory allocator should be already turned off for this
-            # code path, but let's double-check here.
-            assert len(self.kv_cache_config.kv_cache_groups) == 1
-            return self.connector.request_finished(request, block_ids[0])
+        with self._trace_kv_connector_call("request_finished", (request,)):
+            if not isinstance(self.connector, SupportsHMA):
+                # NOTE(Kuntai): We should deprecate this code path after we enforce
+                # all connectors to support HMA.
+                # Hybrid memory allocator should be already turned off for this
+                # code path, but let's double-check here.
+                assert len(self.kv_cache_config.kv_cache_groups) == 1
+                return self.connector.request_finished(request, block_ids[0])
 
-        return self.connector.request_finished_all_groups(request, block_ids)
+            return self.connector.request_finished_all_groups(request, block_ids)
 
     def _request_remaining_blocks(self, request: Request) -> int:
         """Blocks `request` still needs to allocate to hold its full sequence."""

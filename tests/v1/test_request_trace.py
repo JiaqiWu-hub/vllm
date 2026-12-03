@@ -8,7 +8,11 @@ import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreEventType
 from vllm.v1.request import Request, RequestStatus
-from vllm.v1.request_timing import QueueWaitReason, WorkerRequestTiming
+from vllm.v1.request_timing import (
+    KVConnectorTraceEvent,
+    QueueWaitReason,
+    WorkerRequestTiming,
+)
 from vllm.v1.request_trace import RequestTraceWriter
 
 
@@ -50,6 +54,17 @@ def _make_finished_request(request_id: str) -> Request:
         is_prefill=False,
     )
     request.append_output_token_ids([8])
+    request.request_timing.connector_events.append(
+        KVConnectorTraceEvent(
+            interface="get_num_new_matched_tokens",
+            scope="scheduler",
+            started_at=10.05,
+            ended_at=10.15,
+            started_wall_time=100.15,
+            ended_wall_time=100.25,
+            request_ids=(request_id,),
+        )
+    )
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
     request.mark_finished(11.4, 101.5)
     return request
@@ -69,7 +84,7 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert len(records) == 1
 
     record = records[0]
-    assert record["schema_version"] == 2
+    assert record["schema_version"] == 4
     assert record["request_id"] == "request-1"
     assert record["engine_index"] == 3
     assert record["finish_reason"] == "length"
@@ -82,9 +97,7 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert timestamps["first_token_wall"] == 100900
     assert timestamps["finished_wall"] == 101500
     assert all(
-        isinstance(value, int)
-        for value in timestamps.values()
-        if value is not None
+        isinstance(value, int) for value in timestamps.values() if value is not None
     )
     assert not any(key.endswith("_monotonic_s") for key in timestamps)
     assert len(record["queue_wait_intervals"]) == 1
@@ -98,8 +111,7 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
         "SCHEDULED",
     ]
     assert all(
-        isinstance(event["event_wall_ms"], int)
-        for event in record["schedule_events"]
+        isinstance(event["event_wall_ms"], int) for event in record["schedule_events"]
     )
     assert [event["elapsed_ms"] for event in record["schedule_events"]] == [
         pytest.approx(0.0),
@@ -109,6 +121,17 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
         "prefill",
         "decode",
     ]
+    assert record["connector_calls"] == [
+        {
+            "interface": "get_num_new_matched_tokens",
+            "scope": "scheduler",
+            "request_ids": ["request-1"],
+            "retrieve_request_ids": [],
+            "started_wall_ms": 100150,
+            "ended_wall_ms": 100250,
+            "duration_ms": pytest.approx(100.0),
+        }
+    ]
     first_step = record["worker_steps"][0]
     assert first_step["worker_started_wall_ms"] == 100400
     assert first_step["forward_started_wall_ms"] == 100500
@@ -117,7 +140,5 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert first_step["worker_ended_wall_ms"] == 100900
     assert first_step["produced_first_token"]
     assert not any(
-        key.endswith("_monotonic_s")
-        for step in record["worker_steps"]
-        for key in step
+        key.endswith("_monotonic_s") for step in record["worker_steps"] for key in step
     )

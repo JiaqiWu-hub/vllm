@@ -6,6 +6,8 @@ from vllm.v1.request_timing import (
     QueueWaitReason,
     RequestTimingState,
     WorkerRequestTiming,
+    record_kv_connector_retrieve,
+    trace_kv_connector_call,
 )
 
 
@@ -145,3 +147,24 @@ def test_request_timing_state_retains_decode_steps_and_claims_trace_once():
     assert state.finished_at == pytest.approx(11.3)
     assert state.claim_trace()
     assert not state.claim_trace()
+
+
+def test_trace_kv_connector_call_records_interface_and_requests():
+    events = []
+
+    with trace_kv_connector_call(
+        [events],
+        interface="start_load_kv",
+        scope="worker",
+        request_ids=("request-1", "request-2"),
+    ):
+        record_kv_connector_retrieve(("request-2",))
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.interface == "start_load_kv"
+    assert event.scope == "worker"
+    assert event.request_ids == ("request-1", "request-2")
+    assert event.retrieve_request_ids == ("request-2",)
+    assert event.ended_at >= event.started_at
+    assert event.ended_wall_time >= event.started_wall_time

@@ -55,6 +55,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_kv_cache_torch_dtype
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.request_timing import record_kv_connector_retrieve
 from vllm.version import __version__ as VLLM_VERSION
 
 if TYPE_CHECKING:
@@ -878,6 +879,7 @@ class LMCacheConnectorV1Impl:
                     next(layerwise_retriever)
                     next(layerwise_retriever)
                     self.layerwise_retrievers.append(layerwise_retriever)
+                    record_kv_connector_retrieve((request.req_id,))
             else:
                 ret_token_mask = self.lmcache_engine.retrieve(
                     tokens[:lmcache_cached_tokens],
@@ -887,6 +889,7 @@ class LMCacheConnectorV1Impl:
                     request_configs=request.request_configs,
                     req_id=request.req_id,
                 )
+                record_kv_connector_retrieve((request.req_id,))
 
                 # Check the result
                 num_retrieved_tokens = ret_token_mask.sum().item()

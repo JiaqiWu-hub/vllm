@@ -19,18 +19,19 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunne
 from .utils import create_vllm_config
 
 
-def _make_empty_scheduler_output():
+def _make_scheduler_output(request_id: str = "request-1"):
     return SchedulerOutput(
         scheduled_new_reqs=[],
         scheduled_cached_reqs=CachedRequestData.make_empty(),
-        num_scheduled_tokens={},
-        total_num_scheduled_tokens=0,
+        num_scheduled_tokens={request_id: 1},
+        total_num_scheduled_tokens=1,
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
         num_common_prefix_blocks=[],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
         kv_connector_metadata=ExampleConnectorMetadata(),
+        collect_request_timing=True,
     )
 
 
@@ -59,10 +60,10 @@ def test_kv_connector_mixin_clears_metadata():
     try:
         # Minimal scheduler output with empty metadata; mixin should still
         # bind/clear metadata even if no loads happen
-        scheduler_output = _make_empty_scheduler_output()
+        scheduler_output = _make_scheduler_output()
 
         # Invoke the no-forward path which uses the mixin context manager
-        KVConnectorModelRunnerMixin.kv_connector_no_forward(
+        output = KVConnectorModelRunnerMixin.kv_connector_no_forward(
             scheduler_output, vllm_config
         )
 
@@ -72,6 +73,19 @@ def test_kv_connector_mixin_clears_metadata():
         # Test connector wrapper records method calls
         assert connector.call_record.get("bind_connector_metadata", 0) == 1
         assert connector.call_record.get("clear_connector_metadata", 0) == 1
+        assert output.kv_connector_output is not None
+        assert {
+            event.interface for event in output.kv_connector_output.request_trace_events
+        } >= {
+            "bind_connector_metadata",
+            "start_load_kv",
+            "get_finished",
+            "clear_connector_metadata",
+        }
+        assert all(
+            event.request_ids == ("request-1",)
+            for event in output.kv_connector_output.request_trace_events
+        )
     finally:
         # Ensure we clean up the global connector between tests
         ensure_kv_transfer_shutdown()

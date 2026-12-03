@@ -21,6 +21,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.request_timing import KVConnectorTraceEvent, trace_kv_connector_call
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -57,6 +58,9 @@ class ActiveKVConnector(KVConnector):
         self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
 
         self._disabled = False
+        self._request_trace_events: list[KVConnectorTraceEvent] = []
+        self._scheduled_request_ids: tuple[str, ...] = ()
+        self._collect_request_timing = False
 
     def pre_forward(self, scheduler_output: "SchedulerOutput") -> None:
         if self._disabled:
@@ -64,15 +68,38 @@ class ActiveKVConnector(KVConnector):
 
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
-        self.kv_connector.handle_preemptions(kv_connector_metadata)
-        self.kv_connector.bind_connector_metadata(kv_connector_metadata)
+        self._scheduled_request_ids = tuple(scheduler_output.num_scheduled_tokens)
+        self._collect_request_timing = scheduler_output.collect_request_timing
+        event_lists = (
+            [self._request_trace_events] if self._collect_request_timing else []
+        )
+        with trace_kv_connector_call(
+            event_lists,
+            interface="handle_preemptions",
+            scope="worker",
+            request_ids=self._scheduled_request_ids,
+        ):
+            self.kv_connector.handle_preemptions(kv_connector_metadata)
+        with trace_kv_connector_call(
+            event_lists,
+            interface="bind_connector_metadata",
+            scope="worker",
+            request_ids=self._scheduled_request_ids,
+        ):
+            self.kv_connector.bind_connector_metadata(kv_connector_metadata)
 
         # TODO: sort out KV Connectors' use of forward_context
-        if is_forward_context_available():
-            self.kv_connector.start_load_kv(get_forward_context())
-        else:
-            with set_forward_context(None, self.vllm_config):
+        with trace_kv_connector_call(
+            event_lists,
+            interface="start_load_kv",
+            scope="worker",
+            request_ids=self._scheduled_request_ids,
+        ):
+            if is_forward_context_available():
                 self.kv_connector.start_load_kv(get_forward_context())
+            else:
+                with set_forward_context(None, self.vllm_config):
+                    self.kv_connector.start_load_kv(get_forward_context())
 
     def post_forward(
         self, finished_req_ids: set[str], wait_for_save: bool = True
@@ -80,19 +107,76 @@ class ActiveKVConnector(KVConnector):
         if self._disabled:
             return None
 
-        output = KVConnectorOutput()
+        output = KVConnectorOutput(
+            request_trace_events=list(self._request_trace_events)
+        )
+        event_lists = (
+            [output.request_trace_events] if self._collect_request_timing else []
+        )
+        request_ids = tuple(
+            dict.fromkeys((*self._scheduled_request_ids, *finished_req_ids))
+        )
         if wait_for_save:
-            self.kv_connector.wait_for_save()
-        output.finished_sending, output.finished_recving = (
-            self.kv_connector.get_finished(finished_req_ids)
-        )
-        output.invalid_block_ids = self.kv_connector.get_block_ids_with_load_errors()
-        output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
-        output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
-        output.kv_connector_worker_meta = (
-            self.kv_connector.build_connector_worker_meta()
-        )
-        self.kv_connector.clear_connector_metadata()
+            with trace_kv_connector_call(
+                event_lists,
+                interface="wait_for_save",
+                scope="worker",
+                request_ids=request_ids,
+            ):
+                self.kv_connector.wait_for_save()
+        with trace_kv_connector_call(
+            event_lists,
+            interface="get_finished",
+            scope="worker",
+            request_ids=request_ids,
+        ):
+            output.finished_sending, output.finished_recving = (
+                self.kv_connector.get_finished(finished_req_ids)
+            )
+        with trace_kv_connector_call(
+            event_lists,
+            interface="get_block_ids_with_load_errors",
+            scope="worker",
+            request_ids=request_ids,
+        ):
+            output.invalid_block_ids = (
+                self.kv_connector.get_block_ids_with_load_errors()
+            )
+        with trace_kv_connector_call(
+            event_lists,
+            interface="get_kv_connector_stats",
+            scope="worker",
+            request_ids=request_ids,
+        ):
+            output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
+        with trace_kv_connector_call(
+            event_lists,
+            interface="get_kv_cache_events",
+            scope="worker",
+            request_ids=request_ids,
+        ):
+            output.kv_cache_events = (
+                self.kv_connector.get_kv_connector_kv_cache_events()
+            )
+        with trace_kv_connector_call(
+            event_lists,
+            interface="build_connector_worker_meta",
+            scope="worker",
+            request_ids=request_ids,
+        ):
+            output.kv_connector_worker_meta = (
+                self.kv_connector.build_connector_worker_meta()
+            )
+        with trace_kv_connector_call(
+            event_lists,
+            interface="clear_connector_metadata",
+            scope="worker",
+            request_ids=request_ids,
+        ):
+            self.kv_connector.clear_connector_metadata()
+        self._request_trace_events = []
+        self._scheduled_request_ids = ()
+        self._collect_request_timing = False
         return output
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:

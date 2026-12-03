@@ -2,6 +2,9 @@
 
 import enum
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import msgspec
@@ -14,6 +17,88 @@ class QueueWaitReason(enum.StrEnum):
     CAPACITY = "capacity"
     CONSTRAINT = "constraint"
     READY = "ready"
+
+
+class KVConnectorTraceEvent(
+    msgspec.Struct,
+    array_like=True,
+    omit_defaults=True,
+    gc=False,
+):
+    """One external KV connector API call retained for request tracing."""
+
+    interface: str
+    scope: str
+    started_at: float
+    ended_at: float
+    started_wall_time: float
+    ended_wall_time: float
+    request_ids: tuple[str, ...]
+    retrieve_request_ids: tuple[str, ...] = ()
+
+
+_active_kv_connector_trace_event: ContextVar[KVConnectorTraceEvent | None] = (
+    ContextVar("active_kv_connector_trace_event", default=None)
+)
+
+
+def record_kv_connector_retrieve(request_ids: Iterable[str]) -> None:
+    """Mark the active connector trace event as having submitted RETRIEVE work.
+
+    Args:
+        request_ids: Requests for which RETRIEVE work was successfully submitted.
+    """
+    event = _active_kv_connector_trace_event.get()
+    if event is None:
+        return
+
+    merged_request_ids = tuple(
+        dict.fromkeys((*event.retrieve_request_ids, *request_ids))
+    )
+    event.retrieve_request_ids = merged_request_ids
+
+
+@contextmanager
+def trace_kv_connector_call(
+    event_lists: Iterable[list[KVConnectorTraceEvent]],
+    interface: str,
+    scope: str,
+    request_ids: Iterable[str],
+) -> Iterator[None]:
+    """Record one external KV connector API call in request trace event lists.
+
+    Args:
+        event_lists: Request-owned event lists that should receive the call.
+        interface: Connector API method name.
+        scope: Process-side scope, either ``scheduler`` or ``worker``.
+        request_ids: Requests associated with the connector call.
+    """
+    target_event_lists = tuple(event_lists)
+    target_request_ids = tuple(request_ids)
+    if not target_event_lists or not target_request_ids:
+        yield
+        return
+
+    started_at = time.monotonic()
+    started_wall_time = time.time()
+    event = KVConnectorTraceEvent(
+        interface=interface,
+        scope=scope,
+        started_at=started_at,
+        ended_at=started_at,
+        started_wall_time=started_wall_time,
+        ended_wall_time=started_wall_time,
+        request_ids=target_request_ids,
+    )
+    token = _active_kv_connector_trace_event.set(event)
+    try:
+        yield
+    finally:
+        event.ended_at = time.monotonic()
+        event.ended_wall_time = time.time()
+        _active_kv_connector_trace_event.reset(token)
+        for event_list in target_event_lists:
+            event_list.append(event)
 
 
 class WorkerRequestTiming(
@@ -123,6 +208,7 @@ class RequestTimingState:
     queue_wait_intervals: list[QueueWaitInterval] = field(default_factory=list)
     worker_steps: list[WorkerStepTrace] = field(default_factory=list)
     schedule_events: list[RequestScheduleEvent] = field(default_factory=list)
+    connector_events: list[KVConnectorTraceEvent] = field(default_factory=list)
     finished_at: float = 0.0
     finished_wall_at: float = 0.0
     trace_emitted: bool = False

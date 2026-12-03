@@ -5,6 +5,7 @@ import pytest
 
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.request_timing import KVConnectorTraceEvent
 
 pytestmark = pytest.mark.cpu_test
 
@@ -16,12 +17,14 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         finished_recving: set[str] | None = None,
         invalid_block_ids: set[int] | None = None,
         expected_finished_count: int = 0,
+        request_trace_events: list[KVConnectorTraceEvent] | None = None,
     ):
         self.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending,
             finished_recving=finished_recving,
             invalid_block_ids=invalid_block_ids or set(),
             expected_finished_count=expected_finished_count,
+            request_trace_events=request_trace_events or [],
         )
 
     def __repr__(self):
@@ -83,6 +86,38 @@ def test_aggregate_workers_output():
     assert aggregated.finished_sending is None
     assert aggregated.finished_recving == {"req2"}
     assert aggregated.invalid_block_ids == {3, 4, 5}
+
+
+def test_aggregate_workers_output_uses_selected_rank_trace_events():
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    rank_zero_event = KVConnectorTraceEvent(
+        interface="start_load_kv",
+        scope="worker",
+        started_at=1.0,
+        ended_at=1.1,
+        started_wall_time=10.0,
+        ended_wall_time=10.1,
+        request_ids=("req1",),
+    )
+    rank_one_event = KVConnectorTraceEvent(
+        interface="start_load_kv",
+        scope="worker",
+        started_at=1.2,
+        ended_at=1.3,
+        started_wall_time=10.2,
+        ended_wall_time=10.3,
+        request_ids=("req1",),
+    )
+
+    aggregated = aggregator.aggregate(
+        [
+            DummyModelRunnerOutput(request_trace_events=[rank_zero_event]),
+            DummyModelRunnerOutput(request_trace_events=[rank_one_event]),
+        ]
+    )
+
+    assert aggregated is not None
+    assert aggregated.kv_connector_output.request_trace_events == [rank_zero_event]
 
 
 def test_aggregate_workers_output_with_expected_finished_count():

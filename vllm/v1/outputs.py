@@ -11,7 +11,7 @@ import torch
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.request_timing import WorkerRequestTiming
+from vllm.v1.request_timing import KVConnectorTraceEvent, WorkerRequestTiming
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVConnectorKVEvents
@@ -204,6 +204,8 @@ class KVConnectorOutput:
     # IDs of externally computed KV blocks that failed to load.
     # Requests referencing these blocks should be rescheduled to recompute them
     invalid_block_ids: set[int] = field(default_factory=set)
+    # Connector API calls collected while executing this worker step.
+    request_trace_events: list[KVConnectorTraceEvent] = field(default_factory=list)
     # Configuration describing how many finished sending/receiving
     # notifications should be expected for each request. This allows
     # handshake-based connectors like Nixl to update the KVOutputAggregator.
@@ -219,6 +221,7 @@ class KVConnectorOutput:
             and not self.kv_cache_events
             and not self.invalid_block_ids
             and not self.kv_connector_worker_meta
+            and not self.request_trace_events
         )
 
 

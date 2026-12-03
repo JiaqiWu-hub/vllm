@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Any
 
 from vllm import envs
 from vllm.logger import init_logger
-from vllm.v1.request_timing import QueueWaitInterval, WorkerStepTrace
+from vllm.v1.request_timing import (
+    KVConnectorTraceEvent,
+    QueueWaitInterval,
+    WorkerStepTrace,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -18,7 +22,7 @@ logger = init_logger(__name__)
 class RequestTraceWriter:
     """Write one complete JSONL trace record when a request finishes."""
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 4
 
     def __init__(self, trace_file: str, engine_index: int) -> None:
         self.trace_file = trace_file
@@ -169,6 +173,9 @@ class RequestTraceWriter:
                 }
                 for event in timing.schedule_events
             ],
+            "connector_calls": [
+                self._connector_call_record(event) for event in timing.connector_events
+            ],
             "worker_steps": [
                 self._worker_step_record(index, step, wall_offset)
                 for index, step in enumerate(timing.worker_steps)
@@ -190,6 +197,22 @@ class RequestTraceWriter:
             ),
             "duration_ms": RequestTraceWriter._seconds_to_ms(
                 max(0.0, interval.ended_at - interval.started_at)
+            ),
+        }
+
+    @staticmethod
+    def _connector_call_record(event: KVConnectorTraceEvent) -> dict[str, Any]:
+        return {
+            "interface": event.interface,
+            "scope": event.scope,
+            "request_ids": list(event.request_ids),
+            "retrieve_request_ids": list(event.retrieve_request_ids),
+            "started_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                event.started_wall_time
+            ),
+            "ended_wall_ms": RequestTraceWriter._wall_time_to_ms(event.ended_wall_time),
+            "duration_ms": RequestTraceWriter._seconds_to_ms(
+                max(0.0, event.ended_at - event.started_at)
             ),
         }
 
