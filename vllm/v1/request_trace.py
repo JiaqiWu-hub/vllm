@@ -18,7 +18,7 @@ logger = init_logger(__name__)
 class RequestTraceWriter:
     """Write one complete JSONL trace record when a request finishes."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, trace_file: str, engine_index: int) -> None:
         self.trace_file = trace_file
@@ -114,17 +114,15 @@ class RequestTraceWriter:
             "output_tokens": request.num_output_tokens,
             "max_tokens": request.max_tokens,
             "num_preemptions": request.num_preemptions,
-            "timestamps": {
-                "arrival_wall_s": self._nonzero(request.arrival_time),
-                "frontend_started_wall_s": self._nonzero(timing.frontend_started_at),
-                "queued_monotonic_s": self._nonzero(timing.queued_at),
-                "queued_wall_s": self._nonzero(timing.queued_wall_at),
-                "scheduled_monotonic_s": self._nonzero(timing.scheduled_at),
-                "scheduled_wall_s": self._nonzero(timing.scheduled_wall_at),
-                "first_token_monotonic_s": self._nonzero(timing.first_token_at),
-                "first_token_wall_s": self._nonzero(timing.first_token_wall_at),
-                "finished_monotonic_s": self._nonzero(timing.finished_at),
-                "finished_wall_s": self._nonzero(timing.finished_wall_at),
+            "timestamps_ms": {
+                "arrival_wall": self._wall_time_to_ms(request.arrival_time),
+                "frontend_started_wall": self._wall_time_to_ms(
+                    timing.frontend_started_at
+                ),
+                "queued_wall": self._wall_time_to_ms(timing.queued_wall_at),
+                "scheduled_wall": self._wall_time_to_ms(timing.scheduled_wall_at),
+                "first_token_wall": self._wall_time_to_ms(timing.first_token_wall_at),
+                "finished_wall": self._wall_time_to_ms(timing.finished_wall_at),
             },
             "durations_ms": {
                 "frontend_preprocess": self._seconds_to_ms(
@@ -162,8 +160,7 @@ class RequestTraceWriter:
             "schedule_events": [
                 {
                     "event": event.event,
-                    "monotonic_s": event.timestamp,
-                    "wall_s": event.wall_time,
+                    "event_wall_ms": self._wall_time_to_ms(event.wall_time),
                     "elapsed_ms": self._seconds_to_ms(
                         max(0.0, event.timestamp - timing.queued_at)
                     )
@@ -185,12 +182,12 @@ class RequestTraceWriter:
     ) -> dict[str, Any]:
         return {
             "reason": interval.reason.value,
-            "started_monotonic_s": interval.started_at,
-            "ended_monotonic_s": interval.ended_at,
-            "started_wall_s": interval.started_wall_time
-            or (interval.started_at + wall_offset),
-            "ended_wall_s": interval.ended_wall_time
-            or (interval.ended_at + wall_offset),
+            "started_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                interval.started_wall_time or (interval.started_at + wall_offset)
+            ),
+            "ended_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                interval.ended_wall_time or (interval.ended_at + wall_offset)
+            ),
             "duration_ms": RequestTraceWriter._seconds_to_ms(
                 max(0.0, interval.ended_at - interval.started_at)
             ),
@@ -205,16 +202,21 @@ class RequestTraceWriter:
         return {
             "index": index,
             "phase": step.phase,
-            "worker_started_monotonic_s": step.worker_started_at,
-            "worker_started_wall_s": step.worker_started_at + wall_offset,
-            "forward_started_monotonic_s": step.forward_started_at,
-            "forward_started_wall_s": step.forward_started_at + wall_offset,
-            "forward_ended_monotonic_s": step.forward_ended_at,
-            "forward_ended_wall_s": step.forward_ended_at + wall_offset,
-            "sampling_started_monotonic_s": step.sampling_started_at,
-            "sampling_started_wall_s": step.sampling_started_at + wall_offset,
-            "worker_ended_monotonic_s": step.worker_ended_at,
-            "worker_ended_wall_s": step.worker_ended_at + wall_offset,
+            "worker_started_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                step.worker_started_at + wall_offset
+            ),
+            "forward_started_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                step.forward_started_at + wall_offset
+            ),
+            "forward_ended_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                step.forward_ended_at + wall_offset
+            ),
+            "sampling_started_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                step.sampling_started_at + wall_offset
+            ),
+            "worker_ended_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                step.worker_ended_at + wall_offset
+            ),
             "worker_duration_ms": RequestTraceWriter._seconds_to_ms(
                 max(0.0, step.worker_ended_at - step.worker_started_at)
             ),
@@ -238,5 +240,5 @@ class RequestTraceWriter:
         return seconds * 1000.0
 
     @staticmethod
-    def _nonzero(value: float) -> float | None:
-        return value if value != 0.0 else None
+    def _wall_time_to_ms(value: float) -> int | None:
+        return round(value * 1000) if value != 0.0 else None
