@@ -58,6 +58,7 @@ def _make_finished_request(request_id: str) -> Request:
         KVConnectorTraceEvent(
             interface="get_num_new_matched_tokens",
             scope="scheduler",
+            call_index=1,
             started_at=10.05,
             ended_at=10.15,
             started_wall_time=100.15,
@@ -84,7 +85,7 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert len(records) == 1
 
     record = records[0]
-    assert record["schema_version"] == 4
+    assert record["schema_version"] == 5
     assert record["request_id"] == "request-1"
     assert record["engine_index"] == 3
     assert record["finish_reason"] == "length"
@@ -125,8 +126,10 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
         {
             "interface": "get_num_new_matched_tokens",
             "scope": "scheduler",
+            "call_index": 1,
             "request_ids": ["request-1"],
             "retrieve_request_ids": [],
+            "retrieve_completed_request_ids": [],
             "started_wall_ms": 100150,
             "ended_wall_ms": 100250,
             "duration_ms": pytest.approx(100.0),

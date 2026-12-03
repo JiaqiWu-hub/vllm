@@ -93,6 +93,7 @@ def test_aggregate_workers_output_uses_selected_rank_trace_events():
     rank_zero_event = KVConnectorTraceEvent(
         interface="start_load_kv",
         scope="worker",
+        call_index=1,
         started_at=1.0,
         ended_at=1.1,
         started_wall_time=10.0,
@@ -102,6 +103,7 @@ def test_aggregate_workers_output_uses_selected_rank_trace_events():
     rank_one_event = KVConnectorTraceEvent(
         interface="start_load_kv",
         scope="worker",
+        call_index=2,
         started_at=1.2,
         ended_at=1.3,
         started_wall_time=10.2,

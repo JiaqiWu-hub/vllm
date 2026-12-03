@@ -29,17 +29,20 @@ class KVConnectorTraceEvent(
 
     interface: str
     scope: str
+    call_index: int
     started_at: float
     ended_at: float
     started_wall_time: float
     ended_wall_time: float
     request_ids: tuple[str, ...]
     retrieve_request_ids: tuple[str, ...] = ()
+    retrieve_completed_request_ids: tuple[str, ...] = ()
 
 
-_active_kv_connector_trace_event: ContextVar[KVConnectorTraceEvent | None] = (
-    ContextVar("active_kv_connector_trace_event", default=None)
+_active_kv_connector_trace_event: ContextVar[KVConnectorTraceEvent | None] = ContextVar(
+    "active_kv_connector_trace_event", default=None
 )
+_connector_call_indices: dict[tuple[str, str], int] = {}
 
 
 def record_kv_connector_retrieve(request_ids: Iterable[str]) -> None:
@@ -56,6 +59,24 @@ def record_kv_connector_retrieve(request_ids: Iterable[str]) -> None:
         dict.fromkeys((*event.retrieve_request_ids, *request_ids))
     )
     event.retrieve_request_ids = merged_request_ids
+
+
+def record_kv_connector_retrieve_completed(
+    request_ids: Iterable[str],
+) -> None:
+    """Mark the active connector call as observing completed RETRIEVE work.
+
+    Args:
+        request_ids: Requests whose RETRIEVE work was observed as complete.
+    """
+    event = _active_kv_connector_trace_event.get()
+    if event is None:
+        return
+
+    merged_request_ids = tuple(
+        dict.fromkeys((*event.retrieve_completed_request_ids, *request_ids))
+    )
+    event.retrieve_completed_request_ids = merged_request_ids
 
 
 @contextmanager
@@ -75,15 +96,19 @@ def trace_kv_connector_call(
     """
     target_event_lists = tuple(event_lists)
     target_request_ids = tuple(request_ids)
-    if not target_event_lists or not target_request_ids:
+    if not target_event_lists:
         yield
         return
 
     started_at = time.monotonic()
     started_wall_time = time.time()
+    call_index_key = (scope, interface)
+    call_index = _connector_call_indices.get(call_index_key, 0) + 1
+    _connector_call_indices[call_index_key] = call_index
     event = KVConnectorTraceEvent(
         interface=interface,
         scope=scope,
+        call_index=call_index,
         started_at=started_at,
         ended_at=started_at,
         started_wall_time=started_wall_time,

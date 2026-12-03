@@ -22,7 +22,10 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
-from vllm.v1.request_timing import trace_kv_connector_call
+from vllm.v1.request_timing import (
+    record_kv_connector_retrieve_completed,
+    trace_kv_connector_call,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
@@ -140,6 +143,7 @@ class KVConnectorModelRunnerMixin:
                 output.finished_sending, output.finished_recving = (
                     kv_connector.get_finished(scheduler_output.finished_req_ids)
                 )
+                record_kv_connector_retrieve_completed(output.finished_recving or ())
             with trace_kv_connector_call(
                 event_lists,
                 interface="get_block_ids_with_load_errors",

@@ -21,7 +21,11 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
-from vllm.v1.request_timing import KVConnectorTraceEvent, trace_kv_connector_call
+from vllm.v1.request_timing import (
+    KVConnectorTraceEvent,
+    record_kv_connector_retrieve_completed,
+    trace_kv_connector_call,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -133,6 +137,7 @@ class ActiveKVConnector(KVConnector):
             output.finished_sending, output.finished_recving = (
                 self.kv_connector.get_finished(finished_req_ids)
             )
+            record_kv_connector_retrieve_completed(output.finished_recving or ())
         with trace_kv_connector_call(
             event_lists,
             interface="get_block_ids_with_load_errors",

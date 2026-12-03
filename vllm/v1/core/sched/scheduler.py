@@ -2203,7 +2203,10 @@ class Scheduler(SchedulerInterface):
         if not self.collect_request_timing or connector_output is None:
             return
         for event in connector_output.request_trace_events:
-            for request_id in event.request_ids:
+            request_ids = dict.fromkeys(
+                (*event.request_ids, *event.retrieve_completed_request_ids)
+            )
+            for request_id in request_ids:
                 request = self.requests.get(request_id)
                 if request is not None:
                     request.request_timing.connector_events.append(event)

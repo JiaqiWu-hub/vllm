@@ -7,6 +7,7 @@ from vllm.v1.request_timing import (
     RequestTimingState,
     WorkerRequestTiming,
     record_kv_connector_retrieve,
+    record_kv_connector_retrieve_completed,
     trace_kv_connector_call,
 )
 
@@ -164,7 +165,44 @@ def test_trace_kv_connector_call_records_interface_and_requests():
     event = events[0]
     assert event.interface == "start_load_kv"
     assert event.scope == "worker"
+    assert event.call_index >= 1
     assert event.request_ids == ("request-1", "request-2")
     assert event.retrieve_request_ids == ("request-2",)
     assert event.ended_at >= event.started_at
     assert event.ended_wall_time >= event.started_wall_time
+
+
+def test_trace_kv_connector_call_records_retrieve_completion():
+    events = []
+
+    with trace_kv_connector_call(
+        [events],
+        interface="get_finished",
+        scope="worker",
+        request_ids=("running-request",),
+    ):
+        record_kv_connector_retrieve_completed(("loading-request",))
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.interface == "get_finished"
+    assert event.call_index >= 1
+    assert event.request_ids == ("running-request",)
+    assert event.retrieve_completed_request_ids == ("loading-request",)
+
+
+def test_trace_kv_connector_call_records_completion_without_scheduled_ids():
+    events = []
+
+    with trace_kv_connector_call(
+        [events],
+        interface="get_finished",
+        scope="worker",
+        request_ids=(),
+    ):
+        record_kv_connector_retrieve_completed(("loading-request",))
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.request_ids == ()
+    assert event.retrieve_completed_request_ids == ("loading-request",)
