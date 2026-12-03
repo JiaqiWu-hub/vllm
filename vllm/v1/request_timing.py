@@ -37,6 +37,8 @@ class KVConnectorTraceEvent(
     request_ids: tuple[str, ...]
     retrieve_request_ids: tuple[str, ...] = ()
     retrieve_completed_request_ids: tuple[str, ...] = ()
+    prefetch_trigger_request_ids: tuple[str, ...] = ()
+    prefetch_completed_request_ids: tuple[str, ...] = ()
 
 
 _active_kv_connector_trace_event: ContextVar[KVConnectorTraceEvent | None] = ContextVar(
@@ -45,18 +47,31 @@ _active_kv_connector_trace_event: ContextVar[KVConnectorTraceEvent | None] = Con
 _connector_call_indices: dict[tuple[str, str], int] = {}
 
 
-def record_kv_connector_retrieve(request_ids: Iterable[str]) -> None:
-    """Mark the active connector trace event as having submitted RETRIEVE work.
+def _next_kv_connector_call_index(scope: str, interface: str) -> int:
+    call_index_key = (scope, interface)
+    call_index = _connector_call_indices.get(call_index_key, 0) + 1
+    _connector_call_indices[call_index_key] = call_index
+    return call_index
+
+
+def record_kv_connector_retrieve(
+    request_ids: Iterable[str],
+) -> None:
+    """Mark the active connector call as having submitted RETRIEVE work.
 
     Args:
         request_ids: Requests for which RETRIEVE work was successfully submitted.
     """
+    target_request_ids = tuple(request_ids)
+    if not target_request_ids:
+        return
+
     event = _active_kv_connector_trace_event.get()
     if event is None:
         return
 
     merged_request_ids = tuple(
-        dict.fromkeys((*event.retrieve_request_ids, *request_ids))
+        dict.fromkeys((*event.retrieve_request_ids, *target_request_ids))
     )
     event.retrieve_request_ids = merged_request_ids
 
@@ -77,6 +92,38 @@ def record_kv_connector_retrieve_completed(
         dict.fromkeys((*event.retrieve_completed_request_ids, *request_ids))
     )
     event.retrieve_completed_request_ids = merged_request_ids
+
+
+def record_kv_connector_prefetch_started(request_ids: Iterable[str]) -> None:
+    """Mark the active connector call as triggering PREFETCH work.
+
+    Args:
+        request_ids: Requests whose PREFETCH work was triggered by this call.
+    """
+    event = _active_kv_connector_trace_event.get()
+    if event is None:
+        return
+
+    merged_request_ids = tuple(
+        dict.fromkeys((*event.prefetch_trigger_request_ids, *request_ids))
+    )
+    event.prefetch_trigger_request_ids = merged_request_ids
+
+
+def record_kv_connector_prefetch_completed(request_ids: Iterable[str]) -> None:
+    """Mark the active connector call as observing completed PREFETCH work.
+
+    Args:
+        request_ids: Requests whose PREFETCH work was observed as complete.
+    """
+    event = _active_kv_connector_trace_event.get()
+    if event is None:
+        return
+
+    merged_request_ids = tuple(
+        dict.fromkeys((*event.prefetch_completed_request_ids, *request_ids))
+    )
+    event.prefetch_completed_request_ids = merged_request_ids
 
 
 @contextmanager
@@ -102,13 +149,10 @@ def trace_kv_connector_call(
 
     started_at = time.monotonic()
     started_wall_time = time.time()
-    call_index_key = (scope, interface)
-    call_index = _connector_call_indices.get(call_index_key, 0) + 1
-    _connector_call_indices[call_index_key] = call_index
     event = KVConnectorTraceEvent(
         interface=interface,
         scope=scope,
-        call_index=call_index,
+        call_index=_next_kv_connector_call_index(scope, interface),
         started_at=started_at,
         ended_at=started_at,
         started_wall_time=started_wall_time,

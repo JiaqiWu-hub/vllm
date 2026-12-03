@@ -64,6 +64,8 @@ def _make_finished_request(request_id: str) -> Request:
             started_wall_time=100.15,
             ended_wall_time=100.25,
             request_ids=(request_id,),
+            prefetch_trigger_request_ids=(request_id,),
+            prefetch_completed_request_ids=(request_id,),
         )
     )
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
@@ -85,7 +87,7 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert len(records) == 1
 
     record = records[0]
-    assert record["schema_version"] == 5
+    assert record["schema_version"] == 6
     assert record["request_id"] == "request-1"
     assert record["engine_index"] == 3
     assert record["finish_reason"] == "length"
@@ -130,6 +132,8 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
             "request_ids": ["request-1"],
             "retrieve_request_ids": [],
             "retrieve_completed_request_ids": [],
+            "prefetch_trigger_request_ids": ["request-1"],
+            "prefetch_completed_request_ids": ["request-1"],
             "started_wall_ms": 100150,
             "ended_wall_ms": 100250,
             "duration_ms": pytest.approx(100.0),

@@ -22,7 +22,7 @@ logger = init_logger(__name__)
 class RequestTraceWriter:
     """Write one complete JSONL trace record when a request finishes."""
 
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     def __init__(self, trace_file: str, engine_index: int) -> None:
         self.trace_file = trace_file
@@ -210,6 +210,12 @@ class RequestTraceWriter:
             "retrieve_request_ids": list(event.retrieve_request_ids),
             "retrieve_completed_request_ids": list(
                 event.retrieve_completed_request_ids
+            ),
+            "prefetch_trigger_request_ids": list(
+                event.prefetch_trigger_request_ids
+            ),
+            "prefetch_completed_request_ids": list(
+                event.prefetch_completed_request_ids
             ),
             "started_wall_ms": RequestTraceWriter._wall_time_to_ms(
                 event.started_wall_time

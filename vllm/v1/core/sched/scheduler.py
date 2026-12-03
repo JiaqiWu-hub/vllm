@@ -58,7 +58,12 @@ from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.request_timing import QueueWaitReason, trace_kv_connector_call
+from vllm.v1.request_timing import (
+    QueueWaitReason,
+    record_kv_connector_prefetch_completed,
+    record_kv_connector_prefetch_started,
+    trace_kv_connector_call,
+)
 from vllm.v1.request_trace import RequestTraceWriter
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -744,14 +749,35 @@ class Scheduler(SchedulerInterface):
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
+                        prefetch_triggered = any(
+                            request.request_id in event.prefetch_trigger_request_ids
+                            for event in request.request_timing.connector_events
+                        )
+                        prefetch_completed = any(
+                            request.request_id
+                            in event.prefetch_completed_request_ids
+                            for event in request.request_timing.connector_events
+                        )
                         with self._trace_kv_connector_call(
                             "get_num_new_matched_tokens", (request,)
                         ):
+                            if self.collect_request_timing and not prefetch_triggered:
+                                record_kv_connector_prefetch_started(
+                                    (request.request_id,)
+                                )
                             ext_tokens, load_kv_async = (
                                 self.connector.get_num_new_matched_tokens(
                                     request, num_new_local_computed_tokens
                                 )
                             )
+                            if (
+                                self.collect_request_timing
+                                and ext_tokens is not None
+                                and not prefetch_completed
+                            ):
+                                record_kv_connector_prefetch_completed(
+                                    (request.request_id,)
+                                )
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because

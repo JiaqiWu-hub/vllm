@@ -6,6 +6,8 @@ from vllm.v1.request_timing import (
     QueueWaitReason,
     RequestTimingState,
     WorkerRequestTiming,
+    record_kv_connector_prefetch_completed,
+    record_kv_connector_prefetch_started,
     record_kv_connector_retrieve,
     record_kv_connector_retrieve_completed,
     trace_kv_connector_call,
@@ -172,6 +174,10 @@ def test_trace_kv_connector_call_records_interface_and_requests():
     assert event.ended_wall_time >= event.started_wall_time
 
 
+def test_record_kv_connector_retrieve_without_active_call_is_noop():
+    record_kv_connector_retrieve(("request-1",))
+
+
 def test_trace_kv_connector_call_records_retrieve_completion():
     events = []
 
@@ -189,6 +195,30 @@ def test_trace_kv_connector_call_records_retrieve_completion():
     assert event.call_index >= 1
     assert event.request_ids == ("running-request",)
     assert event.retrieve_completed_request_ids == ("loading-request",)
+
+
+def test_trace_kv_connector_call_records_prefetch_markers():
+    events = []
+
+    with trace_kv_connector_call(
+        [events],
+        interface="get_num_new_matched_tokens",
+        scope="scheduler",
+        request_ids=("request-1",),
+    ):
+        record_kv_connector_prefetch_started(("request-1",))
+        record_kv_connector_prefetch_started(("request-1",))
+        record_kv_connector_prefetch_completed(("request-1",))
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.prefetch_trigger_request_ids == ("request-1",)
+    assert event.prefetch_completed_request_ids == ("request-1",)
+
+
+def test_record_kv_connector_prefetch_without_active_call_is_noop():
+    record_kv_connector_prefetch_started(("request-1",))
+    record_kv_connector_prefetch_completed(("request-1",))
 
 
 def test_trace_kv_connector_call_records_completion_without_scheduled_ids():
