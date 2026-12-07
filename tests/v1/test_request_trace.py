@@ -38,6 +38,8 @@ def _make_finished_request(request_id: str) -> Request:
             forward_ended_at=10.6,
             sampling_started_at=10.7,
             worker_ended_at=10.8,
+            compute_started_at=10.45,
+            compute_ended_at=10.65,
         ),
         first_token_at=10.8,
         first_token_wall_at=100.9,
@@ -50,6 +52,8 @@ def _make_finished_request(request_id: str) -> Request:
             forward_ended_at=11.1,
             sampling_started_at=11.2,
             worker_ended_at=11.3,
+            compute_started_at=11.0,
+            compute_ended_at=11.1,
         ),
         is_prefill=False,
     )
@@ -87,7 +91,7 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert len(records) == 1
 
     record = records[0]
-    assert record["schema_version"] == 6
+    assert record["schema_version"] == 7
     assert record["request_id"] == "request-1"
     assert record["engine_index"] == 3
     assert record["finish_reason"] == "length"
@@ -144,6 +148,9 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert first_step["forward_started_wall_ms"] == 100500
     assert first_step["forward_ended_wall_ms"] == 100700
     assert first_step["sampling_started_wall_ms"] == 100800
+    assert first_step["compute_started_wall_ms"] == 100550
+    assert first_step["compute_ended_wall_ms"] == 100750
+    assert first_step["compute_duration_ms"] == pytest.approx(200.0)
     assert first_step["worker_ended_wall_ms"] == 100900
     assert first_step["produced_first_token"]
     assert not any(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (  # noqa: E501
@@ -13,13 +14,17 @@ from vllm.distributed.kv_transfer.kv_transfer_state import (
 )
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 
 # Importing utils registers TestExampleConnector with the factory
 from .utils import create_vllm_config
 
 
-def _make_scheduler_output(request_id: str = "request-1"):
+def _make_scheduler_output(
+    request_id: str = "request-1",
+    external_kv_load_req_ids: set[str] | None = None,
+):
     return SchedulerOutput(
         scheduled_new_reqs=[],
         scheduled_cached_reqs=CachedRequestData.make_empty(),
@@ -32,6 +37,7 @@ def _make_scheduler_output(request_id: str = "request-1"):
         free_encoder_mm_hashes=[],
         kv_connector_metadata=ExampleConnectorMetadata(),
         collect_request_timing=True,
+        external_kv_load_req_ids=external_kv_load_req_ids or set(),
     )
 
 
@@ -86,6 +92,94 @@ def test_kv_connector_mixin_clears_metadata():
             event.request_ids == ("request-1",)
             for event in output.kv_connector_output.request_trace_events
         )
+        start_load_event = next(
+            event
+            for event in output.kv_connector_output.request_trace_events
+            if event.interface == "start_load_kv"
+        )
+        assert start_load_event.retrieve_request_ids == ()
     finally:
         # Ensure we clean up the global connector between tests
+        ensure_kv_transfer_shutdown()
+
+
+def test_kv_connector_mixin_attributes_async_external_loads_to_start_load_kv():
+    vllm_config = create_vllm_config(
+        kv_connector="TestExampleConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"name": "unit"},
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    mock_tp_group = MagicMock()
+    mock_tp_group.broadcast_object.side_effect = lambda value, src=0: value
+
+    with patch(
+        "vllm.distributed.parallel_state.get_tp_group",
+        return_value=mock_tp_group,
+    ):
+        ensure_kv_transfer_initialized(vllm_config, kv_cache_config)
+
+    try:
+        scheduler_output = _make_scheduler_output(
+            external_kv_load_req_ids={"loading-request"}
+        )
+        output = KVConnectorModelRunnerMixin.kv_connector_no_forward(
+            scheduler_output, vllm_config
+        )
+
+        assert output.kv_connector_output is not None
+        start_load_event = next(
+            event
+            for event in output.kv_connector_output.request_trace_events
+            if event.interface == "start_load_kv"
+        )
+        assert start_load_event.request_ids == ("request-1",)
+        assert start_load_event.retrieve_request_ids == ("loading-request",)
+    finally:
+        ensure_kv_transfer_shutdown()
+
+
+def test_active_kv_connector_attributes_async_load_to_start_load_kv():
+    vllm_config = create_vllm_config(
+        kv_connector="TestExampleConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"name": "unit"},
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    mock_tp_group = MagicMock()
+    mock_tp_group.broadcast_object.side_effect = lambda value, src=0: value
+
+    with patch(
+        "vllm.distributed.parallel_state.get_tp_group",
+        return_value=mock_tp_group,
+    ):
+        ensure_kv_transfer_initialized(vllm_config, kv_cache_config)
+
+    try:
+        connector = ActiveKVConnector(vllm_config, {})
+        scheduler_output = _make_scheduler_output(
+            external_kv_load_req_ids={"loading-request"}
+        )
+        with patch(
+            "vllm.v1.worker.gpu.kv_connector.is_forward_context_available",
+            return_value=True,
+        ), patch(
+            "vllm.v1.worker.gpu.kv_connector.get_forward_context",
+            return_value=SimpleNamespace(attn_metadata=None),
+        ):
+            connector.pre_forward(scheduler_output)
+        output = connector.post_forward(set(), wait_for_save=False)
+
+        assert output is not None
+        start_load_event = next(
+            event
+            for event in output.request_trace_events
+            if event.interface == "start_load_kv"
+        )
+        assert start_load_event.retrieve_request_ids == ("loading-request",)
+    finally:
         ensure_kv_transfer_shutdown()

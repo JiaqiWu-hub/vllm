@@ -23,6 +23,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.request_timing import (
     KVConnectorTraceEvent,
+    record_kv_connector_retrieve,
     record_kv_connector_retrieve_completed,
     trace_kv_connector_call,
 )
@@ -104,6 +105,7 @@ class ActiveKVConnector(KVConnector):
             else:
                 with set_forward_context(None, self.vllm_config):
                     self.kv_connector.start_load_kv(get_forward_context())
+            record_kv_connector_retrieve(scheduler_output.external_kv_load_req_ids)
 
     def post_forward(
         self, finished_req_ids: set[str], wait_for_save: bool = True

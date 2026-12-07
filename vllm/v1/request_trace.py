@@ -22,7 +22,7 @@ logger = init_logger(__name__)
 class RequestTraceWriter:
     """Write one complete JSONL trace record when a request finishes."""
 
-    SCHEMA_VERSION = 6
+    SCHEMA_VERSION = 7
 
     def __init__(self, trace_file: str, engine_index: int) -> None:
         self.trace_file = trace_file
@@ -247,6 +247,12 @@ class RequestTraceWriter:
             "sampling_started_wall_ms": RequestTraceWriter._wall_time_to_ms(
                 step.sampling_started_at + wall_offset
             ),
+            "compute_started_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                step.compute_started_at + wall_offset
+            ),
+            "compute_ended_wall_ms": RequestTraceWriter._wall_time_to_ms(
+                step.compute_ended_at + wall_offset
+            ),
             "worker_ended_wall_ms": RequestTraceWriter._wall_time_to_ms(
                 step.worker_ended_at + wall_offset
             ),
@@ -255,6 +261,9 @@ class RequestTraceWriter:
             ),
             "forward_duration_ms": RequestTraceWriter._seconds_to_ms(
                 max(0.0, step.forward_ended_at - step.forward_started_at)
+            ),
+            "compute_duration_ms": RequestTraceWriter._seconds_to_ms(
+                max(0.0, step.compute_ended_at - step.compute_started_at)
             ),
             "sampling_to_worker_end_ms": RequestTraceWriter._seconds_to_ms(
                 max(0.0, step.worker_ended_at - step.sampling_started_at)

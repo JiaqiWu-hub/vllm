@@ -1260,6 +1260,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Run model.
         forward_started_at = 0.0
         forward_ended_at = 0.0
+        compute_start_event = None
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
@@ -1267,6 +1268,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert self.cudagraph_manager is not None
             self.kv_connector.pre_forward(scheduler_output)
             forward_started_at = time.monotonic() if collect_request_timing else 0.0
+            if collect_request_timing:
+                compute_start_event = torch.Event(enable_timing=True)
+                compute_start_event.record()
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
             forward_ended_at = time.monotonic() if collect_request_timing else 0.0
         else:
@@ -1289,6 +1293,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ):
                 self.kv_connector.pre_forward(scheduler_output)
                 forward_started_at = time.monotonic() if collect_request_timing else 0.0
+                if collect_request_timing:
+                    compute_start_event = torch.Event(enable_timing=True)
+                    compute_start_event.record()
                 if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
                     # Run the PIECEWISE graph (compiled PW cudagraph or breakable
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
@@ -1329,6 +1336,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             worker_started_at=worker_started_at,
             forward_started_at=forward_started_at,
             forward_ended_at=forward_ended_at,
+            compute_start_event=compute_start_event,
         )
 
         if not self.is_last_pp_rank:
@@ -1355,6 +1363,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         worker_started_at = self.execute_model_state.worker_started_at
         forward_started_at = self.execute_model_state.forward_started_at
         forward_ended_at = self.execute_model_state.forward_ended_at
+        compute_start_event = self.execute_model_state.compute_start_event
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -1382,6 +1391,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        compute_end_event = None
+        if scheduler_output.collect_request_timing:
+            compute_end_event = torch.Event(enable_timing=True)
+            compute_end_event.record()
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -1432,6 +1445,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled_tokens=num_sampled,
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
+            compute_start_event=compute_start_event,
+            compute_end_event=compute_end_event,
         )
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
@@ -1616,3 +1631,4 @@ class ExecuteModelState(NamedTuple):
     worker_started_at: float
     forward_started_at: float
     forward_ended_at: float
+    compute_start_event: torch.Event | None

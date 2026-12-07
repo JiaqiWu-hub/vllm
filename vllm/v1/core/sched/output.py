@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -247,6 +247,11 @@ class SchedulerOutput:
     # Worker-side request timing is only collected when request statistics are
     # enabled.
     collect_request_timing: bool = False
+
+    # Requests that entered WAITING_FOR_REMOTE_KVS in this scheduling step.
+    # Workers use this to attribute start_load_kv() to the requests whose
+    # external KV load was requested by the scheduler.
+    external_kv_load_req_ids: set[str] = field(default_factory=set)
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

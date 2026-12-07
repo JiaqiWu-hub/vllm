@@ -183,6 +183,8 @@ class WorkerRequestTiming(
     forward_ended_at: float
     sampling_started_at: float
     worker_ended_at: float
+    compute_started_at: float = 0.0
+    compute_ended_at: float = 0.0
 
 
 @dataclass
@@ -195,6 +197,8 @@ class WorkerStepTrace:
     forward_ended_at: float
     sampling_started_at: float
     worker_ended_at: float
+    compute_started_at: float = 0.0
+    compute_ended_at: float = 0.0
     produced_first_token: bool = False
 
 
@@ -265,6 +269,7 @@ class RequestTimingState:
     prefill_forward_active_seconds: float = 0.0
     prefill_inter_step_gap_seconds: float = 0.0
     sampling_started_at: float = 0.0
+    first_token_compute_ended_at: float = 0.0
     first_token_at: float = 0.0
     first_token_wall_at: float = 0.0
     queue_wait_reason: QueueWaitReason = QueueWaitReason.READY
@@ -420,6 +425,8 @@ class RequestTimingState:
                 forward_ended_at=timing.forward_ended_at,
                 sampling_started_at=timing.sampling_started_at,
                 worker_ended_at=timing.worker_ended_at,
+                compute_started_at=timing.compute_started_at,
+                compute_ended_at=timing.compute_ended_at,
                 produced_first_token=produced_first_token,
             )
         )
@@ -435,25 +442,23 @@ class RequestTimingState:
             )
 
         self.prefill_inter_step_gap_seconds += max(
-            0.0, timing.forward_started_at - timing.worker_started_at
+            0.0, timing.compute_started_at - timing.worker_started_at
         )
         self.prefill_forward_active_seconds += max(
-            0.0, timing.forward_ended_at - timing.forward_started_at
+            0.0, timing.compute_ended_at - timing.compute_started_at
         )
 
         if first_token_at is None:
             self.prefill_inter_step_gap_seconds += max(
-                0.0, timing.worker_ended_at - timing.forward_ended_at
+                0.0, timing.worker_ended_at - timing.compute_ended_at
             )
             self.last_worker_ended_at = timing.worker_ended_at
             return
 
         self.sampling_started_at = timing.sampling_started_at
+        self.first_token_compute_ended_at = timing.compute_ended_at
         self.first_token_at = first_token_at
         self.first_token_wall_at = first_token_wall_at or time.time()
-        self.prefill_inter_step_gap_seconds += max(
-            0.0, self.sampling_started_at - timing.forward_ended_at
-        )
 
     def mark_finished(self, timestamp: float, wall_timestamp: float) -> None:
         """Record terminal timestamps and close any active queue interval."""
@@ -500,7 +505,7 @@ class RequestTimingState:
             prefill_forward_active_seconds=self.prefill_forward_active_seconds,
             prefill_inter_step_gap_seconds=self.prefill_inter_step_gap_seconds,
             first_token_postprocess_seconds=max(
-                0.0, self.first_token_at - self.sampling_started_at
+                0.0, self.first_token_at - self.first_token_compute_ended_at
             ),
             first_token_wall_time=self.first_token_wall_at,
         )

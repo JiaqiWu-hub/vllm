@@ -1,12 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import time
 
 import numpy as np
 import torch
 
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsTensors, ModelRunnerOutput
+from vllm.v1.request_timing import WorkerRequestTiming
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+
+def _finalize_compute_timing(
+    request_timings: dict[str, WorkerRequestTiming] | None,
+    compute_start_event: torch.Event | None,
+    compute_end_event: torch.Event | None,
+) -> None:
+    """Populate GPU compute timestamps after an existing synchronization point."""
+    if (
+        not request_timings
+        or compute_start_event is None
+        or compute_end_event is None
+    ):
+        return
+
+    compute_ended_at = time.monotonic()
+    compute_duration_seconds = max(
+        0.0, compute_start_event.elapsed_time(compute_end_event) / 1000.0
+    )
+    compute_started_at = compute_ended_at - compute_duration_seconds
+    for timing in request_timings.values():
+        timing.compute_started_at = compute_started_at
+        timing.compute_ended_at = compute_ended_at
 
 
 class AsyncOutput(AsyncModelRunnerOutput):
@@ -17,6 +42,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_sampled_tokens: torch.Tensor,
         main_stream: torch.cuda.Stream,
         copy_stream: torch.cuda.Stream,
+        compute_start_event: torch.Event | None = None,
+        compute_end_event: torch.Event | None = None,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -25,6 +52,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.copy_event = torch.cuda.Event()
+        self.compute_start_event = compute_start_event
+        self.compute_end_event = compute_end_event
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -47,6 +76,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> ModelRunnerOutput:
         self.copy_event.synchronize()
+        _finalize_compute_timing(
+            self.model_runner_output.request_timings,
+            self.compute_start_event,
+            self.compute_end_event,
+        )
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.

@@ -1,8 +1,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request_timing import (
+    KVConnectorTraceEvent,
     QueueWaitReason,
     RequestTimingState,
     WorkerRequestTiming,
@@ -26,6 +30,8 @@ def test_request_timing_state_chunked_prefill_decomposition():
             forward_ended_at=10.5,
             sampling_started_at=10.6,
             worker_ended_at=10.7,
+            compute_started_at=10.25,
+            compute_ended_at=10.55,
         )
     )
     state.observe_worker_step(
@@ -35,6 +41,8 @@ def test_request_timing_state_chunked_prefill_decomposition():
             forward_ended_at=11.4,
             sampling_started_at=11.5,
             worker_ended_at=11.6,
+            compute_started_at=11.08,
+            compute_ended_at=11.52,
         ),
         first_token_at=11.6,
     )
@@ -48,9 +56,9 @@ def test_request_timing_state_chunked_prefill_decomposition():
     assert timing.queue_capacity_seconds == 0.0
     assert timing.queue_constraint_seconds == 0.0
     assert timing.scheduler_dispatch_seconds == pytest.approx(0.1)
-    assert timing.prefill_forward_active_seconds == pytest.approx(0.5)
-    assert timing.prefill_inter_step_gap_seconds == pytest.approx(0.8)
-    assert timing.first_token_postprocess_seconds == pytest.approx(0.1)
+    assert timing.prefill_forward_active_seconds == pytest.approx(0.74)
+    assert timing.prefill_inter_step_gap_seconds == pytest.approx(0.58)
+    assert timing.first_token_postprocess_seconds == pytest.approx(0.08)
     assert timing.first_token_wall_time > 0.0
     assert timing.total_seconds == pytest.approx(1.8)
     assert [step.phase for step in state.worker_steps] == ["prefill", "prefill"]
@@ -71,6 +79,8 @@ def test_request_timing_state_incomplete_request_has_no_snapshot():
             forward_ended_at=10.5,
             sampling_started_at=10.6,
             worker_ended_at=10.7,
+            compute_started_at=10.3,
+            compute_ended_at=10.5,
         )
     )
 
@@ -98,6 +108,8 @@ def test_request_timing_state_queue_wait_is_mutually_exclusive():
             forward_ended_at=11.1,
             sampling_started_at=11.2,
             worker_ended_at=11.3,
+            compute_started_at=11.0,
+            compute_ended_at=11.1,
         ),
         first_token_at=11.3,
     )
@@ -129,6 +141,8 @@ def test_request_timing_state_retains_decode_steps_and_claims_trace_once():
             forward_ended_at=10.5,
             sampling_started_at=10.6,
             worker_ended_at=10.7,
+            compute_started_at=10.4,
+            compute_ended_at=10.65,
         ),
         first_token_at=10.7,
         first_token_wall_at=100.8,
@@ -140,6 +154,8 @@ def test_request_timing_state_retains_decode_steps_and_claims_trace_once():
             forward_ended_at=11.0,
             sampling_started_at=11.1,
             worker_ended_at=11.2,
+            compute_started_at=10.95,
+            compute_ended_at=11.05,
         ),
         is_prefill=False,
     )
@@ -236,3 +252,37 @@ def test_trace_kv_connector_call_records_completion_without_scheduled_ids():
     event = events[0]
     assert event.request_ids == ()
     assert event.retrieve_completed_request_ids == ("loading-request",)
+
+
+def test_scheduler_attaches_connector_event_to_retrieve_request():
+    scheduled_request = SimpleNamespace(
+        request_timing=SimpleNamespace(connector_events=[])
+    )
+    retrieve_request = SimpleNamespace(
+        request_timing=SimpleNamespace(connector_events=[])
+    )
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.collect_request_timing = True
+    scheduler.requests = {
+        "scheduled-request": scheduled_request,
+        "retrieve-request": retrieve_request,
+    }
+    event = KVConnectorTraceEvent(
+        interface="start_load_kv",
+        scope="worker",
+        call_index=1,
+        started_at=10.0,
+        ended_at=10.1,
+        started_wall_time=100.0,
+        ended_wall_time=100.1,
+        request_ids=("scheduled-request",),
+        retrieve_request_ids=("retrieve-request",),
+    )
+
+    Scheduler._record_worker_connector_trace_events(
+        scheduler,
+        SimpleNamespace(request_trace_events=[event]),
+    )
+
+    assert retrieve_request.request_timing.connector_events == [event]
+    assert scheduled_request.request_timing.connector_events == [event]

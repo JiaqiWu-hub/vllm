@@ -23,6 +23,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.request_timing import (
+    record_kv_connector_retrieve,
     record_kv_connector_retrieve_completed,
     trace_kv_connector_call,
 )
@@ -122,6 +123,7 @@ class KVConnectorModelRunnerMixin:
             request_ids=request_ids,
         ):
             kv_connector.start_load_kv(get_forward_context())
+            record_kv_connector_retrieve(scheduler_output.external_kv_load_req_ids)
         try:
             yield output
         finally:

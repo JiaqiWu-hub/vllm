@@ -419,6 +419,7 @@ class Scheduler(SchedulerInterface):
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
+        external_kv_load_req_ids: set[str] = set()
         token_budget = self.max_num_scheduled_tokens
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
@@ -982,6 +983,7 @@ class Scheduler(SchedulerInterface):
                     # into the WAITING_FOR_REMOTE_KV state.
                     queue_wait_reasons[request_id] = QueueWaitReason.REMOTE_KV
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    external_kv_load_req_ids.add(request_id)
                     step_skipped_waiting.prepend_request(request)
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
@@ -1141,6 +1143,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=new_block_ids_to_zero,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             collect_request_timing=self.collect_request_timing,
+            external_kv_load_req_ids=external_kv_load_req_ids,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -2230,7 +2233,13 @@ class Scheduler(SchedulerInterface):
             return
         for event in connector_output.request_trace_events:
             request_ids = dict.fromkeys(
-                (*event.request_ids, *event.retrieve_completed_request_ids)
+                (
+                    *event.request_ids,
+                    *event.retrieve_request_ids,
+                    *event.retrieve_completed_request_ids,
+                    *event.prefetch_trigger_request_ids,
+                    *event.prefetch_completed_request_ids,
+                )
             )
             for request_id in request_ids:
                 request = self.requests.get(request_id)

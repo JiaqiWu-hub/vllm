@@ -239,6 +239,29 @@ AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 PerLayerAttnMetadata: TypeAlias = list[AttnMetadataDict] | AttnMetadataDict
 
 
+def _finalize_compute_timing(
+    request_timings: dict[str, WorkerRequestTiming] | None,
+    compute_start_event: torch.Event | None,
+    compute_end_event: torch.Event | None,
+) -> None:
+    """Populate GPU compute timestamps after an existing synchronization point."""
+    if (
+        not request_timings
+        or compute_start_event is None
+        or compute_end_event is None
+    ):
+        return
+
+    compute_ended_at = time.monotonic()
+    compute_duration_seconds = max(
+        0.0, compute_start_event.elapsed_time(compute_end_event) / 1000.0
+    )
+    compute_started_at = compute_ended_at - compute_duration_seconds
+    for timing in request_timings.values():
+        timing.compute_started_at = compute_started_at
+        timing.compute_ended_at = compute_ended_at
+
+
 # Wrapper for ModelRunnerOutput to support overlapped execution.
 class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
     def __init__(
@@ -250,9 +273,13 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         async_output_copy_stream: torch.cuda.Stream,
         vocab_size: int,
         routed_experts: RoutedExpertsTensors | None = None,
+        compute_start_event: torch.Event | None = None,
+        compute_end_event: torch.Event | None = None,
     ):
         self._model_runner_output = model_runner_output
         self._invalid_req_indices = invalid_req_indices
+        self._compute_start_event = compute_start_event
+        self._compute_end_event = compute_end_event
 
         # Event on the copy stream so we can synchronize the non-blocking copy.
         self.async_copy_ready_event = torch.Event()
@@ -290,6 +317,11 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         """
         max_gen_len = self.sampled_token_ids_cpu.shape[-1]
         self.async_copy_ready_event.synchronize()
+        _finalize_compute_timing(
+            self._model_runner_output.request_timings,
+            self._compute_start_event,
+            self._compute_end_event,
+        )
 
         # Release the device tensors once the copy has completed.
         del self._logprobs_tensors
@@ -420,6 +452,7 @@ class ExecuteModelState(NamedTuple):
     worker_started_at: float
     forward_started_at: float
     forward_ended_at: float
+    compute_start_event: torch.Event | None
 
 
 class GPUModelRunner(
@@ -4320,6 +4353,7 @@ class GPUModelRunner(
         defer_kv_connector_finalize = self.speculative_config is not None
         forward_started_at = 0.0
         forward_ended_at = 0.0
+        compute_start_event = None
         with (
             set_forward_context(
                 attn_metadata,
@@ -4341,6 +4375,9 @@ class GPUModelRunner(
             forward_started_at = (
                 time.monotonic() if scheduler_output.collect_request_timing else 0.0
             )
+            if scheduler_output.collect_request_timing:
+                compute_start_event = torch.Event(enable_timing=True)
+                compute_start_event.record()
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -4424,6 +4461,7 @@ class GPUModelRunner(
             worker_started_at,
             forward_started_at,
             forward_ended_at,
+            compute_start_event,
         )
         self.kv_connector_output = kv_connector_output
 
@@ -4478,6 +4516,7 @@ class GPUModelRunner(
             worker_started_at,
             forward_started_at,
             forward_ended_at,
+            compute_start_event,
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
@@ -4493,6 +4532,10 @@ class GPUModelRunner(
         )
         with record_function_or_nullcontext("gpu_model_runner: sample"):
             sampler_output = self._sample(logits, spec_decode_metadata)
+        compute_end_event = None
+        if scheduler_output.collect_request_timing:
+            compute_end_event = torch.Event(enable_timing=True)
+            compute_end_event.record()
 
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids, scheduler_output
@@ -4673,6 +4716,11 @@ class GPUModelRunner(
             )
 
         if not self.use_async_scheduling:
+            _finalize_compute_timing(
+                request_timings,
+                compute_start_event,
+                compute_end_event,
+            )
             if self.routed_experts_initialized:
                 # Sync path: D2H was issued in ``_bookkeeping_sync`` and
                 # synchronized by ``_to_list``'s event.synchronize(), so
@@ -4718,6 +4766,8 @@ class GPUModelRunner(
                 async_output_copy_stream=self._get_or_create_async_output_copy_stream(),
                 vocab_size=self.input_batch.vocab_size,
                 routed_experts=routed_experts_snapshot,
+                compute_start_event=compute_start_event,
+                compute_end_event=compute_end_event,
             )
         with record_function_or_nullcontext(
             "gpu_model_runner: set_async_sampled_token_ids"

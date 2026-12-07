@@ -332,6 +332,7 @@ def test_throttle_prefills_excludes_remote_kv_resume():
     # r2: a second remote-KV request; complete its async load while r1 decodes.
     scheduler.add_request(r2)
     output = scheduler.schedule()  # r1 decodes; r2 -> WAITING_FOR_REMOTE_KVS
+    assert output.external_kv_load_req_ids == {r2.request_id}
     assert r2.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     scheduler.update_from_output(
         output, create_model_runner_output([r1], finished_recving={"r2"})
