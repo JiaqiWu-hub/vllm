@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     VLLM_LOGGING_COLOR: str = "auto"
     NO_COLOR: bool = False
     VLLM_LOG_STATS_INTERVAL: float = 10.0
-    VLLM_REQUEST_TRACE_ENABLED: bool = True
+    VLLM_REQUEST_TRACE_ENABLED: bool = False
     VLLM_REQUEST_TRACE_FILE: str = os.path.join(
         tempfile.gettempdir(), "vllm_request_trace.jsonl"
     )
@@ -792,10 +792,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Write one JSONL scheduling trace record when each request finishes.
     "VLLM_REQUEST_TRACE_ENABLED": lambda: bool(
-        int(os.getenv("VLLM_REQUEST_TRACE_ENABLED", "1"))
+        int(os.getenv("VLLM_REQUEST_TRACE_ENABLED", "0"))
     ),
-    # Request trace output path. The default keeps tracing enabled without
-    # requiring additional deployment configuration.
+    # Request trace output path used when request tracing is enabled.
     "VLLM_REQUEST_TRACE_FILE": lambda: os.getenv(
         "VLLM_REQUEST_TRACE_FILE",
         os.path.join(tempfile.gettempdir(), "vllm_request_trace.jsonl"),
