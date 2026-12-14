@@ -12,8 +12,10 @@ from vllm.distributed.kv_transfer.kv_transfer_state import (
     ensure_kv_transfer_shutdown,
     get_kv_transfer_group,
 )
+from vllm.forward_context import set_forward_context
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.request_timing import trace_layerwise_kv_connector_call
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 
@@ -141,6 +143,50 @@ def test_kv_connector_mixin_attributes_async_external_loads_to_start_load_kv():
         ensure_kv_transfer_shutdown()
 
 
+def test_kv_connector_mixin_collects_layerwise_calls():
+    vllm_config = create_vllm_config(
+        kv_connector="TestExampleConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"name": "unit"},
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    mock_tp_group = MagicMock()
+    mock_tp_group.broadcast_object.side_effect = lambda value, src=0: value
+
+    with patch(
+        "vllm.distributed.parallel_state.get_tp_group",
+        return_value=mock_tp_group,
+    ):
+        ensure_kv_transfer_initialized(vllm_config, kv_cache_config)
+
+    try:
+        scheduler_output = _make_scheduler_output()
+        with (
+            set_forward_context(None, vllm_config),
+            KVConnectorModelRunnerMixin._get_kv_connector_output(
+                scheduler_output,
+                wait_for_save=False,
+            ) as output,
+        ):
+            with trace_layerwise_kv_connector_call(
+                "wait_for_layer_load",
+                "model.layers.7.self_attn.attn",
+            ):
+                pass
+
+        layer_event = next(
+            event
+            for event in output.request_trace_events
+            if event.interface == "wait_for_layer_load"
+        )
+        assert layer_event.layer_name == "model.layers.7.self_attn.attn"
+        assert layer_event.layer_index == 7
+    finally:
+        ensure_kv_transfer_shutdown()
+
+
 def test_active_kv_connector_attributes_async_load_to_start_load_kv():
     vllm_config = create_vllm_config(
         kv_connector="TestExampleConnector",
@@ -172,6 +218,11 @@ def test_active_kv_connector_attributes_async_load_to_start_load_kv():
             return_value=SimpleNamespace(attn_metadata=None),
         ):
             connector.pre_forward(scheduler_output)
+            with trace_layerwise_kv_connector_call(
+                "save_kv_layer",
+                "model.layers.9.self_attn.attn",
+            ):
+                pass
         output = connector.post_forward(set(), wait_for_save=False)
 
         assert output is not None
@@ -181,5 +232,12 @@ def test_active_kv_connector_attributes_async_load_to_start_load_kv():
             if event.interface == "start_load_kv"
         )
         assert start_load_event.retrieve_request_ids == ("loading-request",)
+        layer_event = next(
+            event
+            for event in output.request_trace_events
+            if event.interface == "save_kv_layer"
+        )
+        assert layer_event.layer_name == "model.layers.9.self_attn.attn"
+        assert layer_event.layer_index == 9
     finally:
         ensure_kv_transfer_shutdown()

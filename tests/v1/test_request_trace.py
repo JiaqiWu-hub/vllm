@@ -91,7 +91,7 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert len(records) == 1
 
     record = records[0]
-    assert record["schema_version"] == 7
+    assert record["schema_version"] == 8
     assert record["request_id"] == "request-1"
     assert record["engine_index"] == 3
     assert record["finish_reason"] == "length"
@@ -156,3 +156,24 @@ def test_request_trace_writer_emits_one_json_record_per_request(tmp_path):
     assert not any(
         key.endswith("_monotonic_s") for step in record["worker_steps"] for key in step
     )
+
+
+def test_request_trace_connector_call_includes_layer_metadata():
+    event = KVConnectorTraceEvent(
+        interface="save_kv_layer",
+        scope="worker",
+        call_index=3,
+        started_at=10.0,
+        ended_at=10.2,
+        started_wall_time=100.0,
+        ended_wall_time=100.2,
+        request_ids=("request-1",),
+        layer_name="model.layers.12.self_attn.attn",
+        layer_index=12,
+    )
+
+    record = RequestTraceWriter._connector_call_record(event)
+
+    assert record["interface"] == "save_kv_layer"
+    assert record["layer_name"] == "model.layers.12.self_attn.attn"
+    assert record["layer_index"] == 12

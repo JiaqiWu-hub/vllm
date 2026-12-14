@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import enum
+import re
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 
 import msgspec
@@ -39,12 +40,18 @@ class KVConnectorTraceEvent(
     retrieve_completed_request_ids: tuple[str, ...] = ()
     prefetch_trigger_request_ids: tuple[str, ...] = ()
     prefetch_completed_request_ids: tuple[str, ...] = ()
+    layer_name: str = ""
+    layer_index: int = -1
 
 
 _active_kv_connector_trace_event: ContextVar[KVConnectorTraceEvent | None] = ContextVar(
     "active_kv_connector_trace_event", default=None
 )
+_active_kv_connector_trace_context: ContextVar[
+    tuple[tuple[list[KVConnectorTraceEvent], ...], tuple[str, ...]] | None
+] = ContextVar("active_kv_connector_trace_context", default=None)
 _connector_call_indices: dict[tuple[str, str], int] = {}
+_LAYER_INDEX_PATTERN = re.compile(r"(?:^|[._])layers?[._](\d+)(?:[._]|$)")
 
 
 def _next_kv_connector_call_index(scope: str, interface: str) -> int:
@@ -132,6 +139,8 @@ def trace_kv_connector_call(
     interface: str,
     scope: str,
     request_ids: Iterable[str],
+    layer_name: str = "",
+    layer_index: int = -1,
 ) -> Iterator[None]:
     """Record one external KV connector API call in request trace event lists.
 
@@ -140,6 +149,8 @@ def trace_kv_connector_call(
         interface: Connector API method name.
         scope: Process-side scope, either ``scheduler`` or ``worker``.
         request_ids: Requests associated with the connector call.
+        layer_name: Model layer associated with a layer-wise call.
+        layer_index: Parsed model layer index, or ``-1`` when unavailable.
     """
     target_event_lists = tuple(event_lists)
     target_request_ids = tuple(request_ids)
@@ -158,6 +169,8 @@ def trace_kv_connector_call(
         started_wall_time=started_wall_time,
         ended_wall_time=started_wall_time,
         request_ids=target_request_ids,
+        layer_name=layer_name,
+        layer_index=layer_index,
     )
     token = _active_kv_connector_trace_event.set(event)
     try:
@@ -168,6 +181,66 @@ def trace_kv_connector_call(
         _active_kv_connector_trace_event.reset(token)
         for event_list in target_event_lists:
             event_list.append(event)
+
+
+def activate_kv_connector_trace_scope(
+    event_lists: Iterable[list[KVConnectorTraceEvent]],
+    request_ids: Iterable[str],
+) -> Token[
+    tuple[tuple[list[KVConnectorTraceEvent], ...], tuple[str, ...]] | None
+]:
+    """Activate request trace collection for layer-wise connector calls.
+
+    Args:
+        event_lists: Request-owned event lists that should receive layer calls.
+        request_ids: Requests scheduled in the current worker step.
+
+    Returns:
+        Context token used to restore the previous trace scope.
+    """
+    target_event_lists = tuple(event_lists)
+    if not target_event_lists:
+        return _active_kv_connector_trace_context.set(None)
+    return _active_kv_connector_trace_context.set(
+        (target_event_lists, tuple(request_ids))
+    )
+
+
+def deactivate_kv_connector_trace_scope(
+    token: Token[
+        tuple[tuple[list[KVConnectorTraceEvent], ...], tuple[str, ...]] | None
+    ],
+) -> None:
+    """Restore the request trace scope active before a worker step."""
+    _active_kv_connector_trace_context.reset(token)
+
+
+def _layer_index_from_name(layer_name: str) -> int:
+    match = _LAYER_INDEX_PATTERN.search(layer_name)
+    return int(match.group(1)) if match is not None else -1
+
+
+@contextmanager
+def trace_layerwise_kv_connector_call(
+    interface: str,
+    layer_name: str,
+) -> Iterator[None]:
+    """Trace one per-layer KV connector call in the active worker step."""
+    trace_context = _active_kv_connector_trace_context.get()
+    if trace_context is None:
+        yield
+        return
+
+    event_lists, request_ids = trace_context
+    with trace_kv_connector_call(
+        event_lists,
+        interface=interface,
+        scope="worker",
+        request_ids=request_ids,
+        layer_name=layer_name,
+        layer_index=_layer_index_from_name(layer_name),
+    ):
+        yield
 
 
 class WorkerRequestTiming(

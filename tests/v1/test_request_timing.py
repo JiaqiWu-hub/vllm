@@ -10,11 +10,14 @@ from vllm.v1.request_timing import (
     QueueWaitReason,
     RequestTimingState,
     WorkerRequestTiming,
+    activate_kv_connector_trace_scope,
+    deactivate_kv_connector_trace_scope,
     record_kv_connector_prefetch_completed,
     record_kv_connector_prefetch_started,
     record_kv_connector_retrieve,
     record_kv_connector_retrieve_completed,
     trace_kv_connector_call,
+    trace_layerwise_kv_connector_call,
 )
 
 
@@ -235,6 +238,30 @@ def test_trace_kv_connector_call_records_prefetch_markers():
 def test_record_kv_connector_prefetch_without_active_call_is_noop():
     record_kv_connector_prefetch_started(("request-1",))
     record_kv_connector_prefetch_completed(("request-1",))
+
+
+def test_trace_layerwise_kv_connector_call_records_layer_metadata():
+    events = []
+    token = activate_kv_connector_trace_scope(
+        [events],
+        ("request-1", "request-2"),
+    )
+    try:
+        with trace_layerwise_kv_connector_call(
+            "wait_for_layer_load",
+            "model.layers.7.self_attn.attn",
+        ):
+            pass
+    finally:
+        deactivate_kv_connector_trace_scope(token)
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.interface == "wait_for_layer_load"
+    assert event.scope == "worker"
+    assert event.request_ids == ("request-1", "request-2")
+    assert event.layer_name == "model.layers.7.self_attn.attn"
+    assert event.layer_index == 7
 
 
 def test_trace_kv_connector_call_records_completion_without_scheduled_ids():

@@ -23,6 +23,8 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.request_timing import (
+    activate_kv_connector_trace_scope,
+    deactivate_kv_connector_trace_scope,
     record_kv_connector_retrieve,
     record_kv_connector_retrieve_completed,
     trace_kv_connector_call,
@@ -124,9 +126,14 @@ class KVConnectorModelRunnerMixin:
         ):
             kv_connector.start_load_kv(get_forward_context())
             record_kv_connector_retrieve(scheduler_output.external_kv_load_req_ids)
+        trace_scope_token = activate_kv_connector_trace_scope(
+            event_lists,
+            request_ids,
+        )
         try:
             yield output
         finally:
+            deactivate_kv_connector_trace_scope(trace_scope_token)
             if wait_for_save and not defer_finalize:
                 with trace_kv_connector_call(
                     event_lists,

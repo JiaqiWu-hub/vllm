@@ -23,6 +23,8 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.request_timing import (
     KVConnectorTraceEvent,
+    activate_kv_connector_trace_scope,
+    deactivate_kv_connector_trace_scope,
     record_kv_connector_retrieve,
     record_kv_connector_retrieve_completed,
     trace_kv_connector_call,
@@ -66,6 +68,7 @@ class ActiveKVConnector(KVConnector):
         self._request_trace_events: list[KVConnectorTraceEvent] = []
         self._scheduled_request_ids: tuple[str, ...] = ()
         self._collect_request_timing = False
+        self._trace_scope_token = None
 
     def pre_forward(self, scheduler_output: "SchedulerOutput") -> None:
         if self._disabled:
@@ -77,6 +80,11 @@ class ActiveKVConnector(KVConnector):
         self._collect_request_timing = scheduler_output.collect_request_timing
         event_lists = (
             [self._request_trace_events] if self._collect_request_timing else []
+        )
+        self._deactivate_request_trace_scope()
+        self._trace_scope_token = activate_kv_connector_trace_scope(
+            event_lists,
+            self._scheduled_request_ids,
         )
         with trace_kv_connector_call(
             event_lists,
@@ -113,6 +121,7 @@ class ActiveKVConnector(KVConnector):
         if self._disabled:
             return None
 
+        self._deactivate_request_trace_scope()
         output = KVConnectorOutput(
             request_trace_events=list(self._request_trace_events)
         )
@@ -197,8 +206,14 @@ class ActiveKVConnector(KVConnector):
 
     def set_disabled(self, disabled: bool) -> None:
         # Ensure that layer-wise connector hooks aren't called when disabled.
+        self._deactivate_request_trace_scope()
         kv_transfer_state._KV_CONNECTOR_AGENT = None if disabled else self.kv_connector
         self._disabled = disabled
+
+    def _deactivate_request_trace_scope(self) -> None:
+        if self._trace_scope_token is not None:
+            deactivate_kv_connector_trace_scope(self._trace_scope_token)
+            self._trace_scope_token = None
 
 
 NO_OP_KV_CONNECTOR = KVConnector()

@@ -22,7 +22,7 @@ logger = init_logger(__name__)
 class RequestTraceWriter:
     """Write one complete JSONL trace record when a request finishes."""
 
-    SCHEMA_VERSION = 7
+    SCHEMA_VERSION = 8
 
     def __init__(self, trace_file: str, engine_index: int) -> None:
         self.trace_file = trace_file
@@ -202,7 +202,7 @@ class RequestTraceWriter:
 
     @staticmethod
     def _connector_call_record(event: KVConnectorTraceEvent) -> dict[str, Any]:
-        return {
+        record: dict[str, Any] = {
             "interface": event.interface,
             "scope": event.scope,
             "call_index": event.call_index,
@@ -225,6 +225,10 @@ class RequestTraceWriter:
                 max(0.0, event.ended_at - event.started_at)
             ),
         }
+        if event.layer_name:
+            record["layer_name"] = event.layer_name
+            record["layer_index"] = event.layer_index
+        return record
 
     @staticmethod
     def _worker_step_record(
